@@ -82,6 +82,15 @@ fn js_literal(text: &str) -> String {
 struct TabState {
     id: String,
     web: WebView,
+    // The stack child: a paned holding the primary page, and the
+    // partner page beside it while the tab is split.
+    pane: gtk4::Paned,
+    split_web: Option<WebView>,
+    // Which pane the address field drives.
+    split_focus: bool,
+    split_url: String,
+    split_title: String,
+    split_loaded: bool,
     row: ListBoxRow,
     // Keeps the title label reachable for later tab work (unread dot);
     // the row hierarchy owns the widget itself.
@@ -204,6 +213,25 @@ fn current_tab_id(state: &Shared) -> Option<String> {
     state.stack.visible_child_name().map(|name| name.to_string())
 }
 
+/// The page the address field drives: the focused pane's.
+fn focused_web(tab: &TabState) -> WebView {
+    if tab.split_focus {
+        if let Some(partner) = &tab.split_web {
+            return partner.clone();
+        }
+    }
+    tab.web.clone()
+}
+
+/// The focused pane's address.
+fn front_url(tab: &TabState) -> &str {
+    if tab.split_focus && tab.split_web.is_some() {
+        &tab.split_url
+    } else {
+        &tab.url
+    }
+}
+
 fn current_web(state: &Shared) -> Option<WebView> {
     let visible = current_tab_id(state)?;
     state
@@ -212,7 +240,7 @@ fn current_web(state: &Shared) -> Option<WebView> {
         .unwrap()
         .iter()
         .find(|tab| tab.id == visible)
-        .map(|tab| tab.web.clone())
+        .map(focused_web)
 }
 
 fn save_session(state: &Shared) {
@@ -232,6 +260,11 @@ fn save_session(state: &Shared) {
             title: tab.title.clone(),
             pinned: tab.pinned,
             name: tab.name.clone(),
+            split_url: if tab.split_web.is_some() {
+                tab.split_url.clone()
+            } else {
+                String::new()
+            },
         });
     }
     let shape = search_core::session::Shape {
@@ -300,7 +333,7 @@ fn update_bookmark_icon(state: &Shared) {
             .as_ref()
             .and_then(|id| tabs.iter().find(|tab| &tab.id == id));
         match current {
-            Some(tab) => state.bookmarks.lock().unwrap().contains(&tab.url),
+            Some(tab) => state.bookmarks.lock().unwrap().contains(front_url(tab)),
             None => false,
         }
     };
@@ -629,33 +662,272 @@ fn tab_display(title: &str, url: &str, private: bool, name: &str) -> String {
     }
 }
 
+/// The partner pane's wiring: its own address, title, history,
+/// zoom, Dusk, and icon, kept apart from the primary page's.
+/// Deliberately lighter than the primary's (no forms watcher, no
+/// veil, no context menu of its own in this first cut) — the
+/// pane is a page beside the page, driven through the same
+/// address field when focused.
+fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
+    let state_w = state.clone();
+    let id_w = tab_id.to_string();
+    web.connect_load_changed(move |web, event| {
+        match event {
+            webkit6::LoadEvent::Started => {
+                let focused = {
+                    let tabs = state_w.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id_w)
+                        .map(|tab| tab.split_focus)
+                        .unwrap_or(false)
+                };
+                if focused {
+                    let mut tabs = state_w.tabs.lock().unwrap();
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_w) {
+                        tab.tls_bad = false;
+                    }
+                }
+                let uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+                let private = {
+                    let tabs = state_w.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id_w)
+                        .map(|tab| tab.private)
+                        .unwrap_or(false)
+                };
+                apply_pane_settings(&state_w, web, private, &uri);
+            }
+            webkit6::LoadEvent::Finished => {
+                let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+                let page_title = web.title().unwrap_or_default().to_string();
+                let is_private = {
+                    let mut tabs = state_w.tabs.lock().unwrap();
+                    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_w) else {
+                        return;
+                    };
+                    let private = tab.private;
+                    // The partner was put to sleep with its tab:
+                    // this finish is the blank, not a page.
+                    if tab.asleep && page_url == "about:blank" {
+                        return;
+                    }
+                    tab.split_url = page_url.clone();
+                    if !page_title.is_empty() {
+                        tab.split_title = page_title.clone();
+                    }
+                    private
+                };
+                if !is_private && !page_url.is_empty() && page_url != "about:blank" {
+                    let mut history = state_w.history.lock().unwrap();
+                    history.record(&page_url, &page_title);
+                    history.save(&state_w.history_path);
+                    drop(history);
+                    refresh_completion(&state_w);
+                }
+                let visible = state_w
+                    .stack
+                    .visible_child_name()
+                    .map(|name| name.to_string());
+                let focused = {
+                    let tabs = state_w.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id_w)
+                        .map(|tab| tab.split_focus)
+                        .unwrap_or(false)
+                };
+                if visible.as_deref() == Some(id_w.as_str()) && focused {
+                    state_w.entry.set_text(&page_url);
+                    update_bookmark_icon(&state_w);
+                    update_lock_icon(&state_w);
+                }
+                save_session(&state_w);
+                apply_dusk(&state_w, &id_w, &page_url);
+                maybe_fetch_favicon(&state_w, &id_w, &page_url);
+            }
+            _ => {}
+        }
+    });
+    let state_tls = state.clone();
+    let id_tls = tab_id.to_string();
+    web.connect_load_failed_with_tls_errors(move |_, _, _, _| {
+        let focused = {
+            let tabs = state_tls.tabs.lock().unwrap();
+            tabs.iter()
+                .find(|tab| tab.id == id_tls)
+                .map(|tab| tab.split_focus)
+                .unwrap_or(false)
+        };
+        if focused {
+            let mut tabs = state_tls.tabs.lock().unwrap();
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_tls) {
+                tab.tls_bad = true;
+            }
+        }
+        false
+    });
+}
+
+/// Give a tab its partner pane: a second page beside the first,
+/// focused, loading the given address now or when first shown.
+fn attach_split(state: &Shared, tab_id: &str, url: &str, load_now: bool, focus_partner: bool) {
+    let (partner, pane) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let partner = match &tab.session {
+            Some(session) => WebView::builder().network_session(session).build(),
+            None => WebView::new(),
+        };
+        (partner, tab.pane.clone())
+    };
+    if let Some(filter) = state.filter.lock().unwrap().clone() {
+        if let Some(manager) = partner.user_content_manager() {
+            manager.add_filter(&filter);
+        }
+    }
+    if let Some(session) = partner.network_session() {
+        wire_downloads(state, &session);
+    }
+    wire_split_web(state, tab_id, &partner);
+    pane.set_end_child(Some(&partner));
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.split_focus = focus_partner;
+            tab.split_url = url.to_string();
+            tab.split_web = Some(partner.clone());
+            tab.split_loaded = load_now;
+        }
+    }
+    if load_now && !url.is_empty() && url != "about:blank" {
+        partner.load_uri(url);
+    }
+}
+
+/// Split the tab, or separate it back into one page: the partner
+/// opens on the primary page and takes the address field.
+fn toggle_split(state: &Shared, tab_id: &str) {
+    let (is_split, url, pane) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.split_web.is_some(), tab.url.clone(), tab.pane.clone())
+    };
+    if is_split {
+        pane.set_end_child(None::<&gtk4::Widget>);
+        {
+            let mut tabs = state.tabs.lock().unwrap();
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.split_web = None;
+                tab.split_focus = false;
+                tab.split_url = String::new();
+                tab.split_title = String::new();
+                tab.split_loaded = false;
+            }
+        }
+        if current_tab_id(state).as_deref() == Some(tab_id) {
+            if let Some(web) = current_web(state) {
+                web.grab_focus();
+            }
+        }
+    } else {
+        attach_split(state, tab_id, &url, true, true);
+    }
+    save_session(state);
+}
+
+/// Hand the address field to the other pane.
+fn flip_pane_focus(state: &Shared) {
+    let Some(id) = current_tab_id(state) else {
+        return;
+    };
+    let flipped = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.split_web.is_none() {
+            false
+        } else {
+            tab.split_focus = !tab.split_focus;
+            true
+        }
+    };
+    if flipped {
+        let front = {
+            let tabs = state.tabs.lock().unwrap();
+            tabs.iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| front_url(tab).to_string())
+                .unwrap_or_default()
+        };
+        state.entry.set_text(&front);
+        update_bookmark_icon(state);
+        update_lock_icon(state);
+        if let Some(web) = current_web(state) {
+            web.grab_focus();
+        }
+    }
+}
+
 fn select_tab(state: &Shared, id: &str) {
     state.stack.set_visible_child_name(id);
-    let (row, url, needs_load) = {
+    let (row, url, needs_load, split_load) = {
         let mut tabs = state.tabs.lock().unwrap();
         let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
         tab.touched_ms = now_ms();
-        let needs_load = !tab.loaded || tab.asleep;
-        if tab.asleep {
+        let was_asleep = tab.asleep;
+        let needs_load = !tab.loaded || was_asleep;
+        if was_asleep {
             // Waking: undim the row, and let the load below bring
             // the page back (scroll restored at load finish).
             tab.asleep = false;
             tab.label.set_opacity(1.0);
         }
-        (tab.row.clone(), tab.url.clone(), needs_load)
+        // The partner loads alongside: first showing after a
+        // restore, or waking from sleep with its tab.
+        let split_load = match (&tab.split_web, was_asleep || !tab.split_loaded) {
+            (Some(partner), true) if !tab.split_url.is_empty() && tab.split_url != "about:blank" => {
+                tab.split_loaded = true;
+                Some((partner.clone(), tab.split_url.clone()))
+            }
+            _ => None,
+        };
+        let front = front_url(tab).to_string();
+        (tab.row.clone(), front, needs_load, split_load)
     };
     state.list.select_row(Some(&row));
+    if let Some((partner, partner_url)) = split_load {
+        partner.load_uri(&partner_url);
+    }
     if needs_load && !url.is_empty() && url != "about:blank" {
-        {
+        let primary = {
             let mut tabs = state.tabs.lock().unwrap();
-            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
-                tab.loaded = true;
+            match tabs.iter_mut().find(|tab| tab.id == id) {
+                Some(tab) => {
+                    tab.loaded = true;
+                    Some(tab.web.clone())
+                }
+                None => None,
             }
-        }
-        if let Some(web) = current_web(state) {
-            web.load_uri(&url);
+        };
+        // The address the primary pane holds (the entry shows
+        // the focused pane's, which may be the partner's).
+        let primary_url = {
+            let tabs = state.tabs.lock().unwrap();
+            tabs.iter()
+                .find(|tab| tab.id == id)
+                .map(|tab| tab.url.clone())
+                .unwrap_or_default()
+        };
+        if let Some(web) = primary {
+            if !primary_url.is_empty() && primary_url != "about:blank" {
+                web.load_uri(&primary_url);
+            }
         }
     }
     if !url.is_empty() {
@@ -676,7 +948,7 @@ fn add_tab(
     private: bool,
     load_now: bool,
 ) -> String {
-    add_tab_pinned(state, url, title, private, load_now, false, "")
+    add_tab_pinned(state, url, title, private, load_now, false, "", "")
 }
 
 fn add_tab_pinned(
@@ -687,6 +959,7 @@ fn add_tab_pinned(
     load_now: bool,
     pinned: bool,
     name: &str,
+    split_url: &str,
 ) -> String {
     let id = format!("tab-{}", next_id());
     let (web, session) = if private {
@@ -880,17 +1153,24 @@ fn add_tab_pinned(
             tabmenu_action(&group, "pin-toggle", &state, &id_menu, &|state, id| {
                 set_pinned(state, id);
             });
+            tabmenu_action(&group, "split-toggle", &state, &id_menu, &|state, id| {
+                toggle_split(state, id);
+            });
+            tabmenu_action(&group, "pane-flip", &state, &id_menu, &|state, id| {
+                let _ = id;
+                flip_pane_focus(state);
+            });
             tabmenu_action(&group, "close", &state, &id_menu, &|state, id| {
                 close_tab(state, id);
             });
             tabmenu_action(&group, "close-others", &state, &id_menu, &|state, id| {
                 close_others(state, id);
             });
-            let (now_pinned, now_private) = {
+            let (now_pinned, now_private, now_split) = {
                 let tabs = state.tabs.lock().unwrap();
                 tabs.iter()
                     .find(|tab| tab.id == id_menu)
-                    .map(|tab| (tab.pinned, tab.private))
+                    .map(|tab| (tab.pinned, tab.private, tab.split_web.is_some()))
                     .unwrap_or_default()
             };
             let menu = gtk4::gio::Menu::new();
@@ -906,6 +1186,13 @@ fn add_tab_pinned(
             ];
             if !now_private {
                 items.push((if now_pinned { "Unpin Tab" } else { "Pin Tab" }, "tabmenu.pin-toggle"));
+            }
+            items.push((
+                if now_split { "Separate Split Tabs" } else { "Split Tab" },
+                "tabmenu.split-toggle",
+            ));
+            if now_split {
+                items.push(("Focus Other Pane", "tabmenu.pane-flip"));
             }
             items.push(("Close Tab", "tabmenu.close"));
             items.push(("Close Others", "tabmenu.close-others"));
@@ -1004,7 +1291,14 @@ fn add_tab_pinned(
                 }
                 let visible = stack.visible_child_name().map(|n| n.to_string());
                 if visible.as_deref() == Some(id_load.as_str()) {
-                    entry.set_text(&page_url);
+                    let front = {
+                        let tabs = state.tabs.lock().unwrap();
+                        tabs.iter()
+                            .find(|tab| tab.id == id_load)
+                            .map(|tab| front_url(tab).to_string())
+                            .unwrap_or_else(|| page_url.clone())
+                    };
+                    entry.set_text(&front);
                     update_bookmark_icon(&state);
                     update_lock_icon(&state);
                 }
@@ -1048,6 +1342,13 @@ fn add_tab_pinned(
                             std::time::Duration::from_millis(600),
                             move || commit_rename(&state_done, &id_done),
                         );
+                    }
+                }
+                if std::env::var_os("SEARCH_LINUX_SPLIT").is_some() {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static SPLITTING: AtomicBool = AtomicBool::new(false);
+                    if !SPLITTING.swap(true, Ordering::Relaxed) {
+                        toggle_split(&state, &id_load);
                     }
                 }
                 if std::env::var_os("SEARCH_LINUX_SLEEP_NOW").is_some() {
@@ -1408,11 +1709,33 @@ fn add_tab_pinned(
         });
     }
 
-    state.stack.add_named(&web, Some(&id));
+    let pane = gtk4::Paned::new(Orientation::Horizontal);
+    pane.set_wide_handle(true);
+    pane.set_start_child(Some(&web));
+    {
+        let pane_center = pane.clone();
+        let centered = std::rc::Rc::new(std::cell::Cell::new(false));
+        pane.connect_map(move |pane| {
+            if !centered.get() {
+                centered.set(true);
+                let width = pane.width();
+                if width > 1 {
+                    pane_center.set_position(width / 2);
+                }
+            }
+        });
+    }
+    state.stack.add_named(&pane, Some(&id));
     state.list.append(&row);
     state.tabs.lock().unwrap().push(TabState {
         id: id.clone(),
         web: web.clone(),
+        pane: pane.clone(),
+        split_web: None,
+        split_focus: false,
+        split_url: String::new(),
+        split_title: String::new(),
+        split_loaded: false,
         row,
         label,
         mark: mark.clone(),
@@ -1438,6 +1761,11 @@ fn add_tab_pinned(
         title: title.to_string(),
         session,
     });
+    if !split_url.is_empty() {
+        // Restored split: the partner exists but loads only when
+        // the tab is first shown, like a dormant tab.
+        attach_split(state, &id, split_url, false, false);
+    }
     if load_now {
         select_tab(state, &id);
         {
@@ -1537,6 +1865,14 @@ fn awake_reason(state: &Shared, tab_id: &str) -> Option<&'static str> {
     if tab.web.is_playing_audio() {
         return Some("playing sound");
     }
+    if let Some(partner) = &tab.split_web {
+        if partner.is_loading() {
+            return Some("still loading");
+        }
+        if partner.is_playing_audio() {
+            return Some("playing sound");
+        }
+    }
     if downloads_busy {
         return Some("downloading");
     }
@@ -1561,12 +1897,17 @@ fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
             return;
         }
     }
-    let Some(web) = tab_web(state, tab_id) else {
+    // The primary pane is the one asked and let go; the partner
+    // is let go with it below.
+    let Some(primary) = ({
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.web.clone())
+    }) else {
         return;
     };
     let state_typed = state.clone();
     let tab_typed = tab_id.to_string();
-    web.evaluate_javascript(
+    primary.evaluate_javascript(
         "(function(){var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.type==='password')continue;if('value' in e&&e.value!==e.defaultValue)return 'typed'}return ''})()",
         None,
         None,
@@ -1580,12 +1921,15 @@ fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
             if awake_reason(&state_typed, &tab_typed).is_some() && !force {
                 return;
             }
-            let Some(web) = tab_web(&state_typed, &tab_typed) else {
+            let Some(primary) = ({
+                let tabs = state_typed.tabs.lock().unwrap();
+                tabs.iter().find(|tab| tab.id == tab_typed).map(|tab| tab.web.clone())
+            }) else {
                 return;
             };
             let state_scroll = state_typed.clone();
             let tab_scroll = tab_typed.clone();
-            web.evaluate_javascript(
+            primary.evaluate_javascript(
                 "window.scrollY",
                 None,
                 None,
@@ -1594,18 +1938,22 @@ fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
                     let scroll = result
                         .ok()
                         .and_then(|value| value.to_string().parse::<f64>().ok());
-                    {
+                    let (primary, partner) = {
                         let mut tabs = state_scroll.tabs.lock().unwrap();
-                        if let Some(tab) =
-                            tabs.iter_mut().find(|tab| tab.id == tab_scroll)
-                        {
-                            tab.asleep = true;
-                            tab.sleep_scroll = scroll;
-                            tab.label.set_opacity(0.55);
+                        match tabs.iter_mut().find(|tab| tab.id == tab_scroll) {
+                            Some(tab) => {
+                                tab.asleep = true;
+                                tab.sleep_scroll = scroll;
+                                tab.split_loaded = false;
+                                tab.label.set_opacity(0.55);
+                                (tab.web.clone(), tab.split_web.clone())
+                            }
+                            None => return,
                         }
-                    }
-                    if let Some(web) = tab_web(&state_scroll, &tab_scroll) {
-                        web.load_uri("about:blank");
+                    };
+                    primary.load_uri("about:blank");
+                    if let Some(partner) = partner {
+                        partner.load_uri("about:blank");
                     }
                 },
             );
@@ -1725,11 +2073,16 @@ fn close_tab(state: &Shared, id: &str) {
                 title: tab.title.clone(),
                 pinned: false,
                 name: tab.name.clone(),
+                split_url: if tab.split_web.is_some() {
+                    tab.split_url.clone()
+                } else {
+                    String::new()
+                },
             },
         );
         recent.truncate(search_core::session::RECENTLY_CLOSED_CAP);
     }
-    state.stack.remove(&tab.web);
+    state.stack.remove(&tab.pane);
     state.list.remove(&tab.row);
     if state.tabs.lock().unwrap().is_empty() {
         add_tab(state, "about:blank", "", false, true);
@@ -3863,7 +4216,7 @@ fn tab_web(state: &Shared, id: &str) -> Option<WebView> {
         .unwrap()
         .iter()
         .find(|tab| tab.id == id)
-        .map(|tab| tab.web.clone())
+        .map(focused_web)
 }
 
 fn tabmenu_action(
@@ -3915,7 +4268,7 @@ fn update_lock_icon(state: &Shared) {
         let tabs = state.tabs.lock().unwrap();
         tabs.iter()
             .find(|tab| tab.id == id)
-            .map(|tab| (tab.url.clone(), tab.tls_bad))
+            .map(|tab| (front_url(tab).to_string(), tab.tls_bad))
             .unwrap_or_default()
     };
     if url.starts_with("https://") && !tls_bad {
@@ -3972,6 +4325,11 @@ fn apply_site_settings(state: &Shared, tab_id: &str, uri: &str) {
         };
         (tab.web.clone(), tab.private)
     };
+    apply_pane_settings(state, &web, private, uri);
+}
+
+/// One pane's zoom and autoplay, remembered per site.
+fn apply_pane_settings(state: &Shared, web: &WebView, private: bool, uri: &str) {
     if private {
         return;
     }
@@ -5048,7 +5406,7 @@ fn reopen_closed(state: &Shared) {
         }
     };
     if let Some(entry) = entry {
-        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name);
+        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name, &entry.split_url);
         save_session(state);
     }
 }
@@ -5518,6 +5876,10 @@ fn build_ui(app: &Application) {
                 toggle_dusk_site(&state);
                 return Propagation::Stop;
             }
+            if key == Key::Tab && modifiers.contains(ModifierType::SHIFT_MASK) {
+                flip_pane_focus(&state);
+                return Propagation::Stop;
+            }
             if key == Key::H && modifiers.contains(ModifierType::SHIFT_MASK) {
                 toggle_picking(&state);
                 return Propagation::Stop;
@@ -5639,7 +6001,7 @@ fn build_ui(app: &Application) {
                 + saved.tabs[..active].iter().filter(|tab| !tab.pinned).count()
         };
         for entry in &ordered {
-            add_tab_pinned(&state, &entry.url, &entry.title, false, false, entry.pinned, &entry.name);
+            add_tab_pinned(&state, &entry.url, &entry.title, false, false, entry.pinned, &entry.name, &entry.split_url);
         }
         let active_id = state.tabs.lock().unwrap()[active].id.clone();
         select_tab(&state, &active_id);
