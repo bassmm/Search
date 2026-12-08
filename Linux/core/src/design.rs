@@ -280,6 +280,53 @@ pub fn stylesheet(dark: bool) -> String {
     format!("{}\n{}", palette_css(dark), widget_rules())
 }
 
+/// The space colours, token for token from `Spaces.colours`:
+/// index 0 is none (the grey every space had).
+pub const SPACE_COLOURS: [Rgb; 6] = [
+    Rgb::rgb(0.45, 0.47, 0.52),
+    Rgb::rgb(0.26, 0.52, 0.96),
+    Rgb::rgb(0.20, 0.66, 0.45),
+    Rgb::rgb(0.96, 0.62, 0.20),
+    Rgb::rgb(0.90, 0.33, 0.40),
+    Rgb::rgb(0.62, 0.40, 0.90),
+];
+
+pub const SPACE_COLOUR_NAMES: [&str; 6] = ["None", "Blue", "Green", "Orange", "Red", "Violet"];
+
+/// The frame ground washed with a space's colour, as the Mac's
+/// `Spaces.wash` draws it: the colour at 0.07 over a light frame,
+/// 0.11 over a dark one (Subtle strength; Rich and Vivid, with
+/// their OKLab toning, are not ported). None, or an index out of
+/// range from a newer Search, washes nothing, so such a space
+/// looks exactly as unwashed ones do.
+pub fn space_wash_hex(colour: i32, dark: bool) -> Option<String> {
+    if colour < 1 || colour as usize >= SPACE_COLOURS.len() {
+        return None;
+    }
+    let alpha = if dark { 0.11 } else { 0.07 };
+    let frame = Palette::FRAME.for_dark(dark);
+    let tone = SPACE_COLOURS[colour as usize];
+    let blend = |ground: f32, wash: f32| ground * (1.0 - alpha) + wash * alpha;
+    Some(
+        Rgb::rgb(
+            blend(frame.r, tone.r),
+            blend(frame.g, tone.g),
+            blend(frame.b, tone.b),
+        )
+        .hex(),
+    )
+}
+
+/// The stylesheet with a space's wash over the frame colour:
+/// the later definition is the one GTK keeps.
+pub fn stylesheet_with_wash(dark: bool, colour: i32) -> String {
+    let base = stylesheet(dark);
+    match space_wash_hex(colour, dark) {
+        Some(hex) => format!("{base}\n@define-color search-frame {hex};\n"),
+        None => base,
+    }
+}
+
 fn widget_rules() -> &'static str {
     "window.search-app { background-color: @search-frame; color: @search-ink; }\n\
      box.search-settings-page { background-color: @search-ground; }\n\
@@ -425,6 +472,23 @@ mod tests {
         assert!(!Look::System.resolve(false));
         assert_eq!(Look::parse("dark"), Some(Look::Dark));
         assert_eq!(Look::parse("sepia"), None);
+    }
+
+    #[test]
+    #[test]
+    fn space_wash_blends_the_mac_opacities() {
+        // None and out-of-range wash nothing, as on the Mac.
+        assert_eq!(space_wash_hex(0, false), None);
+        assert_eq!(space_wash_hex(0, true), None);
+        assert_eq!(space_wash_hex(9, false), None);
+        assert_eq!(space_wash_hex(-1, true), None);
+        // Blue over the light frame (0.955 grey) at 0.07, and
+        // over the dark frame (0.075) at 0.11.
+        assert_eq!(space_wash_hex(1, false).as_deref(), Some("#e7ecf4"));
+        assert_eq!(space_wash_hex(1, true).as_deref(), Some("#18202c"));
+        let washed = stylesheet_with_wash(false, 1);
+        assert!(washed.contains("@define-color search-frame #e7ecf4;"));
+        assert_eq!(stylesheet_with_wash(false, 0), stylesheet(false));
     }
 
     #[test]

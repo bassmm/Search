@@ -20,6 +20,11 @@ pub const FIRST_SPACE_ID: &str = "00000000-0000-0000-0000-000000000001";
 pub struct SpaceDef {
     pub id: String,
     pub name: String,
+    /// Which of the space colours its chrome wears (see
+    /// `design::SPACE_COLOURS`). 0 is none, as every space from
+    /// before colours reads.
+    #[serde(default)]
+    pub colour: i32,
 }
 
 impl SpaceDef {
@@ -27,6 +32,7 @@ impl SpaceDef {
         SpaceDef {
             id: FIRST_SPACE_ID.to_string(),
             name: "Personal".to_string(),
+            colour: 0,
         }
     }
 }
@@ -226,6 +232,7 @@ mod tests {
                 SpaceDef {
                     id: "work".into(),
                     name: "Work".into(),
+                    colour: 1,
                 },
             ],
             active_space: "work".into(),
