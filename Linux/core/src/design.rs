@@ -345,7 +345,15 @@ fn widget_rules() -> &'static str {
      button.search-segment { background-color: transparent; border: 1px solid @search-hairline; \
        box-shadow: none; color: @search-ink; padding: 4px 12px; }\n\
      button.search-segment:hover { background-color: @search-greys-hover; }\n\
-     button.search-segment:checked { background-color: @search-greys-wash; }"
+     button.search-segment:checked { background-color: @search-greys-wash; }\n\
+     box.search-bookmarksbar { min-height: 30px; background-color: transparent; }\n\
+     button.search-bar-item { background: transparent; border: none; box-shadow: none; \
+       color: @search-ink; font-size: 12px; padding: 3px 8px; border-radius: 6px; }\n\
+     button.search-bar-item:hover { background-color: @search-greys-hover; }\n\
+     button.search-panel-row { background: transparent; border: none; box-shadow: none; \
+       padding: 6px 8px; border-radius: 8px; }\n\
+     button.search-panel-row:hover { background-color: @search-greys-hover; }\n\
+     label.search-panel-caption { color: @search-greys-muted; font-size: 11px; }"
 }
 
 #[cfg(test)]

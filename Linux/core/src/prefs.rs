@@ -26,6 +26,10 @@ pub struct Prefs {
     /// Sites the blocker is paused on, by host.
     #[serde(default)]
     pub blocker_paused: Vec<String>,
+    /// The bookmarks bar above the page. Off unless asked for, as
+    /// in the Mac app's Settings.
+    #[serde(default)]
+    pub bookmarks_bar: bool,
 }
 
 fn default_true() -> bool {
@@ -40,6 +44,7 @@ impl Default for Prefs {
             custom_engine: String::new(),
             blocker_enabled: true,
             blocker_paused: Vec::new(),
+            bookmarks_bar: false,
         }
     }
 }
@@ -87,6 +92,7 @@ mod tests {
         assert_eq!(prefs.engine, Engine::Google);
         assert!(prefs.blocker_enabled);
         assert!(prefs.blocker_paused.is_empty());
+        assert!(!prefs.bookmarks_bar);
         assert_eq!(prefs.search_template(), "https://www.google.com/search?q=%s");
     }
 
@@ -99,6 +105,7 @@ mod tests {
             custom_engine: "example.com/?q={searchTerms}".into(),
             blocker_enabled: false,
             blocker_paused: vec!["example.com".into()],
+            bookmarks_bar: true,
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);

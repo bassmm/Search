@@ -76,11 +76,20 @@ impl Bookmarks {
         out
     }
 
-    /// Bookmark the page if it is not bookmarked, and unbookmark it if
-    /// it is. Returns true when the page is bookmarked afterwards.
-    pub fn toggle(&mut self, title: &str, url: &str) -> bool {
+    /// Bookmark the page at the top level. Returns false when it was
+    /// already bookmarked somewhere.
+    pub fn add(&mut self, title: &str, url: &str) -> bool {
         if self.contains(url) {
-            fn remove(nodes: &mut Vec<Bookmark>, url: &str) -> bool {
+            return false;
+        }
+        self.roots.push(Bookmark::site(title, url));
+        true
+    }
+
+    /// Remove a bookmarked page wherever it sits, pruning folders
+    /// left empty. Returns true when it was bookmarked.
+    pub fn remove_url(&mut self, url: &str) -> bool {
+        fn remove(nodes: &mut Vec<Bookmark>, url: &str) -> bool {
                 let mut removed = false;
                 nodes.retain(|node| match node {
                     Bookmark::Site { url: u, .. } => {
@@ -102,11 +111,17 @@ impl Bookmarks {
                 nodes.retain(|node| !matches!(node, Bookmark::Folder { children, .. } if children.is_empty()));
                 removed
             }
-            remove(&mut self.roots, url);
+        remove(&mut self.roots, url)
+    }
+
+    /// Bookmark the page if it is not bookmarked, and unbookmark it if
+    /// it is. Returns true when the page is bookmarked afterwards.
+    pub fn toggle(&mut self, title: &str, url: &str) -> bool {
+        if self.contains(url) {
+            self.remove_url(url);
             false
         } else {
-            self.roots.push(Bookmark::site(title, url));
-            true
+            self.add(title, url)
         }
     }
 }
@@ -438,6 +453,16 @@ mod tests {
     fn unclosed_lists_still_count() {
         let roots = parse("<DL><p><DT><A HREF=\"https://example.com/\">Example</A>");
         assert_eq!(roots, vec![Bookmark::site("Example", "https://example.com/")]);
+    }
+
+    #[test]
+    fn add_and_remove_url() {
+        let mut bookmarks = Bookmarks::default();
+        assert!(bookmarks.add("Example", "https://example.com/"));
+        assert!(!bookmarks.add("Again", "https://example.com/"));
+        assert!(bookmarks.remove_url("https://example.com/"));
+        assert!(!bookmarks.remove_url("https://example.com/"));
+        assert!(bookmarks.sites().is_empty());
     }
 
     #[test]

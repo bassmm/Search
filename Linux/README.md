@@ -78,10 +78,16 @@ window on its own Wayland socket.
    system), search engine with a custom template, and the blocker
    toggle. Preferences live in `prefs.json` beside the session. The
    default engine is Google, as on the Mac.
-4. **Next:** passwords through the freedesktop Secret Service, the
-   import UI, the bookmarks bar and panels, reader mode, and
-   hide-element.
-5. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
+4. **Done:** bookmarks bar above the page (off unless asked for,
+   overflow behind the menu button), and history, bookmarks, and
+   downloads panels from the sidebar foot, each filterable and
+   through the same design tokens. Downloads are recorded as they
+   land, and closed tabs reopen with `Ctrl+Shift+T`, even across a
+   restart.
+5. **Next:** reader mode, hide-element, context menus, the site
+   card, passwords through the freedesktop Secret Service, and the
+   import UI.
+6. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
 

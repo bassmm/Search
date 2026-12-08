@@ -135,6 +135,23 @@ impl History {
         self.visits.get(&identity(url))
     }
 
+    /// Every visit, newest first, at most `limit`.
+    pub fn all_by_last(&self, limit: usize) -> Vec<Visit> {
+        let mut newest: Vec<&Visit> = self.visits.values().collect();
+        newest.sort_by(|a, b| b.last.cmp(&a.last).then(b.count.cmp(&a.count)));
+        newest.truncate(limit);
+        newest.into_iter().cloned().collect()
+    }
+
+    /// Forget one place. Returns true when it was known.
+    pub fn remove(&mut self, url: &str) -> bool {
+        self.visits.remove(&identity(url)).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.visits.clear();
+    }
+
     pub fn len(&self) -> usize {
         self.visits.len()
     }
@@ -242,6 +259,19 @@ mod tests {
         assert_eq!(recent.len(), 8);
         assert_eq!(recent[0].url, "https://site11.example/");
         assert_eq!(recent[7].url, "https://site4.example/");
+    }
+
+    #[test]
+    fn remove_and_clear_forget_places() {
+        let mut history = History::default();
+        history.record_at("https://example.com/a", "A", 10);
+        history.record_at("https://example.com/b", "B", 20);
+        assert!(history.remove("https://EXAMPLE.com/a#frag"));
+        assert!(!history.remove("https://example.com/a"));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.all_by_last(10).len(), 1);
+        history.clear();
+        assert!(history.is_empty());
     }
 
     #[test]

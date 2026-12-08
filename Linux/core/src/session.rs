@@ -21,6 +21,11 @@ pub struct Entry {
 pub struct Shape {
     pub tabs: Vec<Entry>,
     pub active: usize,
+    /// Tabs closed most recently first, for reopening with
+    /// Ctrl+Shift+T. Kept inside the session file so the list
+    /// survives a restart, as it does on the Mac.
+    #[serde(default)]
+    pub recently_closed: Vec<Entry>,
 }
 
 impl Default for Shape {
@@ -28,7 +33,20 @@ impl Default for Shape {
         Shape {
             tabs: Vec::new(),
             active: 0,
+            recently_closed: Vec::new(),
         }
+    }
+}
+
+/// How many closed tabs reopening remembers.
+pub const RECENTLY_CLOSED_CAP: usize = 10;
+
+impl Shape {
+    /// Remember a closed tab at the front of the reopening list,
+    /// dropping the oldest beyond the cap.
+    pub fn push_recent(&mut self, entry: Entry) {
+        self.recently_closed.insert(0, entry);
+        self.recently_closed.truncate(RECENTLY_CLOSED_CAP);
     }
 }
 
@@ -97,6 +115,10 @@ mod tests {
                 },
             ],
             active: 1,
+            recently_closed: vec![Entry {
+                url: "https://closed.example/".into(),
+                title: "Closed".into(),
+            }],
         };
         write(&path, &shape);
         assert_eq!(read(&path), shape);
@@ -115,6 +137,20 @@ mod tests {
     }
 
     #[test]
+    fn push_recent_keeps_newest_first_up_to_the_cap() {
+        let mut shape = Shape::default();
+        for i in 0..12 {
+            shape.push_recent(Entry {
+                url: format!("https://example.com/{i}"),
+                title: String::new(),
+            });
+        }
+        assert_eq!(shape.recently_closed.len(), RECENTLY_CLOSED_CAP);
+        assert_eq!(shape.recently_closed[0].url, "https://example.com/11");
+        assert_eq!(shape.recently_closed[9].url, "https://example.com/2");
+    }
+
+    #[test]
     fn active_clamps_into_range() {
         let shape = Shape {
             tabs: vec![Entry {
@@ -122,6 +158,7 @@ mod tests {
                 title: String::new(),
             }],
             active: 9,
+            recently_closed: Vec::new(),
         };
         assert_eq!(shape.restored_active(), Some(0));
         assert_eq!(Shape::default().restored_active(), None);

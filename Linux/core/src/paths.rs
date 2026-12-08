@@ -40,6 +40,10 @@ pub fn prefs_file() -> PathBuf {
     data_dir().join("prefs.json")
 }
 
+pub fn downloads_file() -> PathBuf {
+    data_dir().join("downloads.json")
+}
+
 pub fn filters_dir() -> PathBuf {
     data_dir().join("content-filters")
 }

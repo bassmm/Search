@@ -7,6 +7,7 @@
 
 pub mod address;
 pub mod design;
+pub mod downloads;
 pub mod engine;
 pub mod prefs;
 pub mod bookmarks;

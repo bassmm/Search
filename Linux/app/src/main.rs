@@ -22,8 +22,9 @@ use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, Entry, EntryCompletion, EventControllerKey,
     Label, ListBox, ListBoxRow, Orientation, ScrolledWindow, Stack,
 };
-use search_core::bookmarks::Bookmarks;
+use search_core::bookmarks::{Bookmark, Bookmarks};
 use search_core::design::Look;
+use search_core::downloads::{DownloadState, Store as DownloadStore};
 use search_core::history::History;
 use search_core::prefs::Prefs;
 use webkit6::prelude::*;
@@ -78,12 +79,31 @@ struct State {
     prefs: Mutex<Prefs>,
     prefs_path: PathBuf,
     settings_window: Mutex<Option<gtk4::Window>>,
+    downloads: Mutex<DownloadStore>,
+    downloads_path: PathBuf,
+    recent_closed: Mutex<Vec<search_core::session::Entry>>,
+    bookmarks_bar: GtkBox,
+    panels: Mutex<Panels>,
     session_path: PathBuf,
     history_path: PathBuf,
     bookmarks_path: PathBuf,
 }
 
 type Shared = Arc<State>;
+
+#[derive(Default)]
+struct Panels {
+    bookmarks: Option<gtk4::Popover>,
+    history: Option<gtk4::Popover>,
+    downloads: Option<gtk4::Popover>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Bookmarks,
+    History,
+    Downloads,
+}
 
 fn current_tab_id(state: &Shared) -> Option<String> {
     state.stack.visible_child_name().map(|name| name.to_string())
@@ -120,6 +140,7 @@ fn save_session(state: &Shared) {
     let shape = search_core::session::Shape {
         tabs: entries,
         active,
+        recently_closed: state.recent_closed.lock().unwrap().clone(),
     };
     search_core::session::write(&state.session_path, &shape);
 }
@@ -216,6 +237,7 @@ fn toggle_bookmark(state: &Shared) {
     drop(bookmarks);
     update_bookmark_icon(state);
     refresh_completion(state);
+    refresh_bookmarks_bar(state);
 }
 
 fn compile_filter(state: &Shared) {
@@ -259,25 +281,69 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
     session.connect_download_started(move |_, download| {
         let state_cb = state_dl.clone();
         let window = state_dl.window.clone();
+        let record_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let url_for_record = download
+            .response()
+            .and_then(|response| response.uri())
+            .map(|uri| uri.to_string())
+            .unwrap_or_default();
+        let record_for_dialog = record_id.clone();
         download.connect_decide_destination(move |download, suggested| {
             let dialog = gtk4::FileDialog::builder()
                 .title("Save download")
                 .initial_name(suggested)
                 .build();
             let dl = download.clone();
+            let state_save = state_cb.clone();
+            let record_slot = record_for_dialog.clone();
+            let suggested_owned = suggested.to_string();
+            let url_owned = url_for_record.clone();
             dialog.save(
                 Some(&window),
                 None::<&gtk4::gio::Cancellable>,
                 move |result| match result {
-                    Ok(file) => dl.set_destination(&file.uri()),
+                    Ok(file) => {
+                        let path = file
+                            .path()
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let id = {
+                            let mut store = state_save.downloads.lock().unwrap();
+                            let id = store.add(&url_owned, &suggested_owned, &path);
+                            store.save(&state_save.downloads_path);
+                            id
+                        };
+                        *record_slot.lock().unwrap() = Some(id);
+                        dl.set_destination(&file.uri());
+                    }
                     Err(_) => dl.cancel(),
                 },
             );
-            let _ = &state_cb;
             true
         });
-        download.connect_finished(|_| eprintln!("download finished"));
-        download.connect_failed(|_, error| eprintln!("download failed: {error}"));
+        {
+            let state_fin = state_dl.clone();
+            let record_fin = record_id.clone();
+            download.connect_finished(move |_| {
+                if let Some(id) = *record_fin.lock().unwrap() {
+                    let mut store = state_fin.downloads.lock().unwrap();
+                    store.finish(id);
+                    store.save(&state_fin.downloads_path);
+                }
+            });
+        }
+        {
+            let state_fail = state_dl.clone();
+            let record_fail = record_id.clone();
+            download.connect_failed(move |_, error| {
+                if let Some(id) = *record_fail.lock().unwrap() {
+                    let mut store = state_fail.downloads.lock().unwrap();
+                    store.fail(id, &error.to_string());
+                    store.save(&state_fail.downloads_path);
+                }
+            });
+        }
+        let _ = &record_id;
     });
     state
         .download_sessions
@@ -541,6 +607,17 @@ fn close_tab(state: &Shared, id: &str) {
         pos.map(|pos| tabs.remove(pos))
     };
     let Some(tab) = removed else { return };
+    if !tab.private && !tab.url.is_empty() && tab.url != "about:blank" {
+        let mut recent = state.recent_closed.lock().unwrap();
+        recent.insert(
+            0,
+            search_core::session::Entry {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+            },
+        );
+        recent.truncate(search_core::session::RECENTLY_CLOSED_CAP);
+    }
     state.stack.remove(&tab.web);
     state.list.remove(&tab.row);
     if state.tabs.lock().unwrap().is_empty() {
@@ -758,7 +835,28 @@ fn open_settings(state: &Shared) {
     custom_caption.add_css_class("search-settings-caption");
     custom_caption.set_xalign(0.0);
     card.append(&custom_caption);
+    let bar_row = GtkBox::new(Orientation::Horizontal, 8);
+    let bar_label = Label::new(Some("Show bookmarks bar"));
+    bar_label.set_hexpand(true);
+    bar_label.set_xalign(0.0);
+    let bar_switch = gtk4::Switch::new();
+    bar_switch.set_active(state.prefs.lock().unwrap().bookmarks_bar);
+    bar_row.append(&bar_label);
+    bar_row.append(&bar_switch);
+    card.append(&bar_row);
     general.append(&card);
+    {
+        let state = state.clone();
+        bar_switch.connect_state_set(move |_, on| {
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                prefs.bookmarks_bar = on;
+                prefs.save(&state.prefs_path);
+            }
+            refresh_bookmarks_bar(&state);
+            Propagation::Proceed
+        });
+    }
     stack.add_named(&general, Some("general"));
     {
         let state = state.clone();
@@ -851,6 +949,503 @@ fn open_settings(state: &Shared) {
     }
     *state.settings_window.lock().unwrap() = Some(window.clone());
     window.present();
+}
+
+fn open_bookmark_url(state: &Shared, url: &str) {
+    if let Some(web) = current_web(state) {
+        web.load_uri(url);
+    } else {
+        add_tab(state, url, "", false, true);
+    }
+}
+
+fn clear_box(container: &GtkBox) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}
+
+fn flatten_sites(nodes: &[Bookmark], out: &mut Vec<(String, String)>) {
+    for node in nodes {
+        match node {
+            Bookmark::Site { title, url } => out.push((title.clone(), url.clone())),
+            Bookmark::Folder { children, .. } => flatten_sites(children, out),
+        }
+    }
+}
+
+/// A small menu of sites under `parent`, for a bookmarks-bar folder
+/// or the overflow row. Sites open in the current tab.
+fn show_sites_popover(state: &Shared, parent: &Button, title: &str, sites: &[(String, String)]) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(parent);
+    popover.set_position(gtk4::PositionType::Bottom);
+    let content = GtkBox::new(Orientation::Vertical, 6);
+    content.set_margin_start(10);
+    content.set_margin_end(10);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_size_request(280, -1);
+    let heading = Label::new(Some(title));
+    heading.add_css_class("search-settings-title");
+    heading.set_xalign(0.0);
+    content.append(&heading);
+    let list = GtkBox::new(Orientation::Vertical, 2);
+    for (site_title, url) in sites {
+        let (row, open, _delete) = panel_row_shell(
+            if site_title.is_empty() { url } else { site_title },
+            &display_host_path(url),
+            false,
+        );
+        let state = state.clone();
+        let popover = popover.clone();
+        let url = url.clone();
+        open.connect_clicked(move |_| {
+            open_bookmark_url(&state, &url);
+            popover.popdown();
+        });
+        list.append(&row);
+    }
+    if sites.is_empty() {
+        let empty = Label::new(Some("Empty folder"));
+        empty.add_css_class("search-settings-caption");
+        empty.set_xalign(0.0);
+        list.append(&empty);
+    }
+    content.append(&list);
+    popover.set_child(Some(&content));
+    popover.popup();
+}
+
+fn bar_button(state: &Shared, node: &Bookmark) -> Button {
+    match node {
+        Bookmark::Site { title, url } => {
+            let button = Button::with_label(title);
+            button.add_css_class("search-bar-item");
+            button.set_tooltip_text(Some(url.as_str()));
+            let state = state.clone();
+            let url = url.clone();
+            button.connect_clicked(move |_| open_bookmark_url(&state, &url));
+            button
+        }
+        Bookmark::Folder { title, children } => {
+            let button = Button::with_label(&format!("{title} \u{25be}"));
+            button.add_css_class("search-bar-item");
+            button.set_tooltip_text(Some(title.as_str()));
+            let mut sites = Vec::new();
+            flatten_sites(children, &mut sites);
+            let state = state.clone();
+            let title = title.clone();
+            button.connect_clicked(move |button| {
+                show_sites_popover(&state, button, &title, &sites);
+            });
+            button
+        }
+    }
+}
+
+/// Rebuild the bookmarks bar from the top level of the bookmarks:
+/// the first roots inline, the rest behind the overflow menu, as
+/// Chrome and Safari lay the row out. Hidden unless asked for.
+fn refresh_bookmarks_bar(state: &Shared) {
+    let bar = &state.bookmarks_bar;
+    clear_box(bar);
+    if !state.prefs.lock().unwrap().bookmarks_bar {
+        bar.set_visible(false);
+        return;
+    }
+    let roots = state.bookmarks.lock().unwrap().roots.clone();
+    if roots.is_empty() {
+        bar.set_visible(false);
+        return;
+    }
+    bar.set_visible(true);
+    for node in roots.iter().take(14) {
+        bar.append(&bar_button(state, node));
+    }
+    if roots.len() > 14 {
+        let mut sites = Vec::new();
+        flatten_sites(&roots[14..], &mut sites);
+        let overflow = Button::with_label("\u{00bb}");
+        overflow.add_css_class("search-bar-item");
+        let state = state.clone();
+        overflow.connect_clicked(move |button| {
+            show_sites_popover(&state, button, "More bookmarks", &sites);
+        });
+        bar.append(&overflow);
+    }
+}
+
+fn panel_row_shell(title: &str, caption: &str, show_delete: bool) -> (GtkBox, Button, Button) {
+    let row = GtkBox::new(Orientation::Horizontal, 4);
+    let open = Button::new();
+    open.add_css_class("search-panel-row");
+    open.set_hexpand(true);
+    let inner = GtkBox::new(Orientation::Vertical, 1);
+    inner.set_hexpand(true);
+    let title_label = Label::new(Some(title));
+    title_label.set_xalign(0.0);
+    title_label.set_hexpand(true);
+    title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let caption_label = Label::new(Some(caption));
+    caption_label.add_css_class("search-panel-caption");
+    caption_label.set_xalign(0.0);
+    caption_label.set_hexpand(true);
+    caption_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    inner.append(&title_label);
+    inner.append(&caption_label);
+    open.set_child(Some(&inner));
+    let delete = Button::from_icon_name("window-close-symbolic");
+    delete.add_css_class("search-door");
+    delete.set_valign(gtk4::Align::Center);
+    delete.set_visible(show_delete);
+    row.append(&open);
+    row.append(&delete);
+    (row, open, delete)
+}
+
+fn close_panel(state: &Shared, kind: PanelKind) {
+    let popover = {
+        let panels = state.panels.lock().unwrap();
+        match kind {
+            PanelKind::Bookmarks => panels.bookmarks.clone(),
+            PanelKind::History => panels.history.clone(),
+            PanelKind::Downloads => panels.downloads.clone(),
+        }
+    };
+    if let Some(popover) = popover {
+        popover.popdown();
+    }
+}
+
+fn refresh_panel(state: &Shared, kind: PanelKind, list: &GtkBox, search: &Entry) {
+    match kind {
+        PanelKind::History => refresh_history_panel(state, list, search),
+        PanelKind::Bookmarks => refresh_bookmarks_panel(state, list, search),
+        PanelKind::Downloads => refresh_downloads_panel(state, list, search),
+    }
+}
+
+fn empty_panel_label(list: &GtkBox, text: &str) {
+    let label = Label::new(Some(text));
+    label.add_css_class("search-settings-caption");
+    label.set_xalign(0.0);
+    list.append(&label);
+}
+
+fn refresh_history_panel(state: &Shared, list: &GtkBox, search: &Entry) {
+    clear_box(list);
+    let needle = search.text().to_lowercase();
+    let visits = state.history.lock().unwrap().all_by_last(300);
+    let mut shown = 0;
+    for visit in &visits {
+        if !needle.is_empty()
+            && !visit.url.to_lowercase().contains(&needle)
+            && !visit.title.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        shown += 1;
+        let (row, open, delete) = panel_row_shell(
+            if visit.title.is_empty() {
+                &visit.url
+            } else {
+                &visit.title
+            },
+            &display_host_path(&visit.url),
+            true,
+        );
+        {
+            let state = state.clone();
+            let url = visit.url.clone();
+            open.connect_clicked(move |_| {
+                open_bookmark_url(&state, &url);
+                close_panel(&state, PanelKind::History);
+            });
+        }
+        {
+            let state = state.clone();
+            let list = list.clone();
+            let search = search.clone();
+            let url = visit.url.clone();
+            delete.connect_clicked(move |_| {
+                let mut history = state.history.lock().unwrap();
+                history.remove(&url);
+                history.save(&state.history_path);
+                drop(history);
+                refresh_completion(&state);
+                refresh_history_panel(&state, &list, &search);
+            });
+        }
+        list.append(&row);
+    }
+    if shown == 0 {
+        empty_panel_label(list, "No visits match.");
+    }
+}
+
+fn refresh_bookmarks_panel(state: &Shared, list: &GtkBox, search: &Entry) {
+    clear_box(list);
+    let needle = search.text().to_lowercase();
+    let sites = state.bookmarks.lock().unwrap().sites();
+    let mut shown = 0;
+    for (title, url) in &sites {
+        if !needle.is_empty()
+            && !url.to_lowercase().contains(&needle)
+            && !title.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        shown += 1;
+        let (row, open, delete) = panel_row_shell(
+            if title.is_empty() { url } else { title },
+            &display_host_path(url),
+            true,
+        );
+        {
+            let state = state.clone();
+            let url = url.clone();
+            open.connect_clicked(move |_| {
+                open_bookmark_url(&state, &url);
+                close_panel(&state, PanelKind::Bookmarks);
+            });
+        }
+        {
+            let state = state.clone();
+            let list = list.clone();
+            let search = search.clone();
+            let url = url.clone();
+            delete.connect_clicked(move |_| {
+                let mut bookmarks = state.bookmarks.lock().unwrap();
+                bookmarks.remove_url(&url);
+                bookmarks.save(&state.bookmarks_path);
+                drop(bookmarks);
+                refresh_completion(&state);
+                refresh_bookmarks_bar(&state);
+                refresh_bookmarks_panel(&state, &list, &search);
+            });
+        }
+        list.append(&row);
+    }
+    if shown == 0 {
+        empty_panel_label(list, "No bookmarks match.");
+    }
+}
+
+fn refresh_downloads_panel(state: &Shared, list: &GtkBox, search: &Entry) {
+    clear_box(list);
+    let needle = search.text().to_lowercase();
+    let records = state.downloads.lock().unwrap().records.clone();
+    let mut shown = 0;
+    for record in &records {
+        if !needle.is_empty()
+            && !record.filename.to_lowercase().contains(&needle)
+            && !record.url.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        shown += 1;
+        let state_text = match record.state {
+            DownloadState::InProgress => "Downloading".to_string(),
+            DownloadState::Done => "Done".to_string(),
+            DownloadState::Failed => {
+                if record.error.is_empty() {
+                    "Failed".to_string()
+                } else {
+                    format!("Failed: {}", record.error)
+                }
+            }
+            DownloadState::Cancelled => "Cancelled".to_string(),
+        };
+        let caption = if record.path.is_empty() {
+            state_text
+        } else {
+            format!("{} \u{00b7} {}", display_host_path(&record.path), state_text)
+        };
+        let (row, open, delete) = panel_row_shell(&record.filename, &caption, true);
+        {
+            let state = state.clone();
+            let path = record.path.clone();
+            let url = record.url.clone();
+            open.connect_clicked(move |_| {
+                if !path.is_empty() {
+                    let file = gtk4::gio::File::for_path(&path);
+                    let launcher = gtk4::FileLauncher::new(Some(&file));
+                    launcher.launch(
+                        Some(&state.window),
+                        None::<&gtk4::gio::Cancellable>,
+                        |_| {},
+                    );
+                } else if !url.is_empty() {
+                    open_bookmark_url(&state, &url);
+                }
+                close_panel(&state, PanelKind::Downloads);
+            });
+        }
+        {
+            let state = state.clone();
+            let list = list.clone();
+            let search = search.clone();
+            let id = record.id;
+            delete.connect_clicked(move |_| {
+                let mut store = state.downloads.lock().unwrap();
+                store.remove(id);
+                store.save(&state.downloads_path);
+                drop(store);
+                refresh_downloads_panel(&state, &list, &search);
+            });
+        }
+        list.append(&row);
+    }
+    if shown == 0 {
+        empty_panel_label(list, "Nothing downloaded yet.");
+    }
+}
+
+fn build_panel(
+    state: &Shared,
+    kind: PanelKind,
+    parent: &Button,
+) -> (gtk4::Popover, GtkBox, Entry) {
+    let (title, footer) = match kind {
+        PanelKind::Bookmarks => ("Bookmarks", None),
+        PanelKind::History => ("History", Some("Clear history")),
+        PanelKind::Downloads => ("Downloads", Some("Clear finished")),
+    };
+    let popover = gtk4::Popover::new();
+    popover.set_parent(parent);
+    popover.set_position(gtk4::PositionType::Top);
+    let content = GtkBox::new(Orientation::Vertical, 8);
+    content.set_margin_start(10);
+    content.set_margin_end(10);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_size_request(360, -1);
+    let header_row = GtkBox::new(Orientation::Horizontal, 6);
+    let heading = Label::new(Some(title));
+    heading.add_css_class("search-settings-title");
+    heading.set_xalign(0.0);
+    heading.set_hexpand(true);
+    let close = Button::from_icon_name("window-close-symbolic");
+    close.add_css_class("search-door");
+    {
+        let popover = popover.clone();
+        close.connect_clicked(move |_| popover.popdown());
+    }
+    header_row.append(&heading);
+    header_row.append(&close);
+    content.append(&header_row);
+    let search = Entry::new();
+    search.add_css_class("search-entry");
+    search.set_placeholder_text(Some("Filter"));
+    content.append(&search);
+    let list = GtkBox::new(Orientation::Vertical, 2);
+    list.set_margin_top(2);
+    let scroller = ScrolledWindow::new();
+    scroller.set_child(Some(&list));
+    scroller.set_size_request(-1, 260);
+    scroller.set_vexpand(false);
+    content.append(&scroller);
+    if let Some(footer_text) = footer {
+        let footer_button = Button::with_label(footer_text);
+        footer_button.add_css_class("search-door");
+        footer_button.set_halign(gtk4::Align::Start);
+        let state = state.clone();
+        let list = list.clone();
+        let search = search.clone();
+        footer_button.connect_clicked(move |_| {
+            match kind {
+                PanelKind::History => {
+                    let mut history = state.history.lock().unwrap();
+                    history.clear();
+                    history.save(&state.history_path);
+                }
+                PanelKind::Downloads => {
+                    let mut store = state.downloads.lock().unwrap();
+                    store.clear_finished();
+                    store.save(&state.downloads_path);
+                }
+                PanelKind::Bookmarks => {}
+            }
+            refresh_panel(&state, kind, &list, &search);
+        });
+        content.append(&footer_button);
+    }
+    popover.set_child(Some(&content));
+    {
+        let state = state.clone();
+        let list = list.clone();
+        let search = search.clone();
+        search.clone().connect_changed(move |_| refresh_panel(&state, kind, &list, &search));
+    }
+    {
+        let mut panels = state.panels.lock().unwrap();
+        match kind {
+            PanelKind::Bookmarks => panels.bookmarks = Some(popover.clone()),
+            PanelKind::History => panels.history = Some(popover.clone()),
+            PanelKind::Downloads => panels.downloads = Some(popover.clone()),
+        }
+    }
+    (popover, list, search)
+}
+
+fn stored_panel_widgets(
+    state: &Shared,
+    kind: PanelKind,
+) -> Option<(gtk4::Popover, GtkBox, Entry)> {
+    let panels = state.panels.lock().unwrap();
+    let popover = match kind {
+        PanelKind::Bookmarks => panels.bookmarks.clone()?,
+        PanelKind::History => panels.history.clone()?,
+        PanelKind::Downloads => panels.downloads.clone()?,
+    };
+    let content = popover.child()?;
+    let content = content.downcast::<GtkBox>().ok()?;
+    // Children: header row, search entry, scroller, optional footer.
+    let mut iter = content.first_child();
+    let mut search_entry: Option<Entry> = None;
+    let mut list_box: Option<GtkBox> = None;
+    while let Some(child) = iter {
+        if let Ok(entry) = child.clone().downcast::<Entry>() {
+            search_entry = Some(entry);
+        } else if let Ok(scroller) = child.clone().downcast::<ScrolledWindow>() {
+            if let Some(inner) = scroller.child() {
+                if let Ok(list) = inner.downcast::<GtkBox>() {
+                    list_box = Some(list);
+                }
+            }
+        }
+        iter = child.next_sibling();
+    }
+    Some((popover, list_box?, search_entry?))
+}
+
+fn toggle_panel(state: &Shared, kind: PanelKind, parent: &Button) {
+    let (popover, list, search) = match stored_panel_widgets(state, kind) {
+        Some(found) => found,
+        None => build_panel(state, kind, parent),
+    };
+    if popover.is_visible() {
+        popover.popdown();
+    } else {
+        refresh_panel(state, kind, &list, &search);
+        popover.popup();
+    }
+}
+
+fn reopen_closed(state: &Shared) {
+    let entry = {
+        let mut recent = state.recent_closed.lock().unwrap();
+        if recent.is_empty() {
+            None
+        } else {
+            Some(recent.remove(0))
+        }
+    };
+    if let Some(entry) = entry {
+        add_tab(state, &entry.url, &entry.title, false, true);
+        save_session(state);
+    }
 }
 
 fn build_ui(app: &Application) {
@@ -956,9 +1551,21 @@ fn build_ui(app: &Application) {
     bottom_row.set_margin_end(8);
     bottom_row.set_margin_top(4);
     bottom_row.set_margin_bottom(6);
+    let bookmarks_button = Button::from_icon_name("user-bookmarks-symbolic");
+    bookmarks_button.add_css_class("search-door");
+    bookmarks_button.set_tooltip_text(Some("Bookmarks"));
+    let history_button = Button::from_icon_name("document-open-recent-symbolic");
+    history_button.add_css_class("search-door");
+    history_button.set_tooltip_text(Some("History"));
+    let downloads_button = Button::from_icon_name("folder-download-symbolic");
+    downloads_button.add_css_class("search-door");
+    downloads_button.set_tooltip_text(Some("Downloads"));
     let settings_button = Button::from_icon_name("preferences-system-symbolic");
     settings_button.add_css_class("search-door");
     settings_button.set_tooltip_text(Some("Settings"));
+    bottom_row.append(&bookmarks_button);
+    bottom_row.append(&history_button);
+    bottom_row.append(&downloads_button);
     bottom_row.append(&settings_button);
     sidebar.append(&bottom_row);
     let stack = Stack::new();
@@ -1024,8 +1631,18 @@ fn build_ui(app: &Application) {
     find_bar.set_visible(false);
     overlay.add_overlay(&find_bar);
 
+    let right = GtkBox::new(Orientation::Vertical, 0);
+    let bookmarks_bar = GtkBox::new(Orientation::Horizontal, 2);
+    bookmarks_bar.add_css_class("search-bookmarksbar");
+    bookmarks_bar.set_margin_start(10);
+    bookmarks_bar.set_margin_end(10);
+    bookmarks_bar.set_margin_top(2);
+    bookmarks_bar.set_margin_bottom(2);
+    bookmarks_bar.set_visible(false);
+    right.append(&bookmarks_bar);
+    right.append(&overlay);
     body.append(&sidebar);
-    body.append(&overlay);
+    body.append(&right);
     window.set_child(Some(&body));
 
     // Address completion from bookmarks and history. Column 0 is the
@@ -1060,6 +1677,13 @@ fn build_ui(app: &Application) {
         prefs: Mutex::new(initial_prefs),
         prefs_path: search_core::paths::prefs_file(),
         settings_window: Mutex::new(None),
+        downloads: Mutex::new(DownloadStore::load(
+            &search_core::paths::downloads_file(),
+        )),
+        downloads_path: search_core::paths::downloads_file(),
+        recent_closed: Mutex::new(Vec::new()),
+        bookmarks_bar,
+        panels: Mutex::new(Panels::default()),
         session_path: search_core::paths::session_file(),
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
@@ -1141,6 +1765,24 @@ fn build_ui(app: &Application) {
     {
         let state = state.clone();
         settings_button.connect_clicked(move |_| open_settings(&state));
+    }
+    {
+        let state = state.clone();
+        bookmarks_button.connect_clicked(move |button| {
+            toggle_panel(&state, PanelKind::Bookmarks, button)
+        });
+    }
+    {
+        let state = state.clone();
+        history_button.connect_clicked(move |button| {
+            toggle_panel(&state, PanelKind::History, button)
+        });
+    }
+    {
+        let state = state.clone();
+        downloads_button.connect_clicked(move |button| {
+            toggle_panel(&state, PanelKind::Downloads, button)
+        });
     }
     {
         let state = state.clone();
@@ -1229,6 +1871,10 @@ fn build_ui(app: &Application) {
                 add_tab(&state, "about:blank", "", true, true);
                 return Propagation::Stop;
             }
+            if key == Key::T && modifiers.contains(ModifierType::SHIFT_MASK) {
+                reopen_closed(&state);
+                return Propagation::Stop;
+            }
             match key {
                 Key::L => {
                     state.pill.set_visible(true);
@@ -1295,11 +1941,13 @@ fn build_ui(app: &Application) {
     }
 
     refresh_completion(&state);
+    refresh_bookmarks_bar(&state);
     compile_filter(&state);
 
     // Restore last time's tabs dormant, as the Mac app does: only the
     // page in front loads now, the rest load when first shown.
     let saved = search_core::session::read(&state.session_path);
+    *state.recent_closed.lock().unwrap() = saved.recently_closed.clone();
     if let Some(active) = saved.restored_active() {
         for entry in &saved.tabs {
             add_tab(&state, &entry.url, &entry.title, false, false);
@@ -1317,6 +1965,12 @@ fn build_ui(app: &Application) {
     if std::env::var_os("SEARCH_LINUX_SHOW_ADDRESS").is_some() {
         state.pill.set_visible(true);
         state.entry.grab_focus();
+    }
+    match std::env::var("SEARCH_LINUX_OPEN_PANEL").as_deref() {
+        Ok("history") => toggle_panel(&state, PanelKind::History, &history_button),
+        Ok("bookmarks") => toggle_panel(&state, PanelKind::Bookmarks, &bookmarks_button),
+        Ok("downloads") => toggle_panel(&state, PanelKind::Downloads, &downloads_button),
+        _ => {}
     }
 }
 
