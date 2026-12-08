@@ -30,6 +30,23 @@ pub struct Prefs {
     /// in the Mac app's Settings.
     #[serde(default)]
     pub bookmarks_bar: bool,
+    /// What a site may do, by origin and kind ("camera",
+    /// "microphone", "location", "notifications"): true allows,
+    /// false refuses; a missing kind asks next time. The Mac app's
+    /// site card writes the same table.
+    #[serde(default)]
+    pub site_permissions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>>,
+    /// Hosts that may play sound by themselves, by host. Missing
+    /// means allowed, as on the Mac.
+    #[serde(default)]
+    pub autoplay: std::collections::BTreeMap<String, bool>,
+    /// The page size remembered for each host, as a zoom level.
+    #[serde(default)]
+    pub zoom: std::collections::BTreeMap<String, f64>,
+    /// Whether sites may ask to show notifications at all
+    /// (Settings › Privacy on the Mac).
+    #[serde(default = "default_true")]
+    pub site_notifications: bool,
 }
 
 fn default_true() -> bool {
@@ -45,6 +62,10 @@ impl Default for Prefs {
             blocker_enabled: true,
             blocker_paused: Vec::new(),
             bookmarks_bar: false,
+            site_permissions: Default::default(),
+            autoplay: Default::default(),
+            zoom: Default::default(),
+            site_notifications: true,
         }
     }
 }
@@ -75,6 +96,90 @@ impl Prefs {
     pub fn blocker_paused_on(&self, host: &str) -> bool {
         self.blocker_paused.iter().any(|paused| paused == host)
     }
+
+    /// What was decided for this origin and kind: `Some(true)`
+    /// allowed, `Some(false)` refused, `None` not decided, so the
+    /// site is asked.
+    pub fn site_permission(&self, origin: &str, kind: &str) -> Option<bool> {
+        self.site_permissions.get(origin).and_then(|kinds| kinds.get(kind).copied())
+    }
+
+    /// Decide for this origin and kind, or un-decide with `None`
+    /// (the site card's Ask).
+    pub fn set_site_permission(&mut self, origin: &str, kind: &str, value: Option<bool>) {
+        match value {
+            Some(allowed) => {
+                self.site_permissions.entry(origin.to_string()).or_default().insert(kind.to_string(), allowed);
+            }
+            None => {
+                if let Some(kinds) = self.site_permissions.get_mut(origin) {
+                    kinds.remove(kind);
+                }
+            }
+        }
+    }
+
+    /// Whether this host may play sound by itself. Allowed unless
+    /// the card's switch was turned off for it.
+    pub fn autoplay_allowed(&self, host: &str) -> bool {
+        self.autoplay.get(host).copied().unwrap_or(true)
+    }
+
+    pub fn set_autoplay(&mut self, host: &str, allowed: bool) {
+        self.autoplay.insert(host.to_string(), allowed);
+    }
+
+    /// The page size remembered for this host; 1.0 (actual size)
+    /// when the site was never sized.
+    pub fn zoom_for(&self, host: &str) -> f64 {
+        self.zoom.get(host).copied().unwrap_or(1.0)
+    }
+
+    /// Remember this host's page size. Actual size forgets, so the
+    /// table only holds sites sized away from it.
+    pub fn set_zoom(&mut self, host: &str, level: f64) {
+        if (level - 1.0).abs() < 0.001 {
+            self.zoom.remove(host);
+        } else {
+            self.zoom.insert(host.to_string(), level);
+        }
+    }
+}
+
+/// The origin a permission belongs to: scheme, host, and a
+/// non-default port when the address carries one. `None` for a
+/// page with no origin (about:blank and the like).
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            (host, Some(port.to_string()))
+        }
+        _ => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.to_lowercase();
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    match port {
+        Some(port) if port != default_port => Some(format!("{scheme}://{host}:{port}")),
+        _ => Some(format!("{scheme}://{host}")),
+    }
+}
+
+/// The host of an http or https address, lower-cased, without a
+/// port. `None` when the address has none.
+pub fn host_of(url: &str) -> Option<String> {
+    let origin = origin_of(url)?;
+    let authority = origin.split("://").nth(1)?;
+    Some(authority.split(':').next().unwrap_or(authority).to_string())
 }
 
 #[cfg(test)]
@@ -106,12 +211,49 @@ mod tests {
             blocker_enabled: false,
             blocker_paused: vec!["example.com".into()],
             bookmarks_bar: true,
+            site_permissions: Default::default(),
+            autoplay: Default::default(),
+            zoom: Default::default(),
+            site_notifications: true,
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);
         assert_eq!(prefs.search_template(), "https://example.com/?q=%s");
         assert!(prefs.blocker_paused_on("example.com"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn permissions_autoplay_and_zoom_remember() {
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.site_permission("https://example.com", "camera"), None);
+        prefs.set_site_permission("https://example.com", "camera", Some(true));
+        prefs.set_site_permission("https://example.com", "location", Some(false));
+        assert_eq!(prefs.site_permission("https://example.com", "camera"), Some(true));
+        assert_eq!(prefs.site_permission("https://example.com", "location"), Some(false));
+        prefs.set_site_permission("https://example.com", "camera", None);
+        assert_eq!(prefs.site_permission("https://example.com", "camera"), None);
+
+        assert!(prefs.autoplay_allowed("example.com"));
+        prefs.set_autoplay("example.com", false);
+        assert!(!prefs.autoplay_allowed("example.com"));
+        assert!(prefs.autoplay_allowed("other.example"));
+
+        assert_eq!(prefs.zoom_for("example.com"), 1.0);
+        prefs.set_zoom("example.com", 1.25);
+        assert_eq!(prefs.zoom_for("example.com"), 1.25);
+        prefs.set_zoom("example.com", 1.0);
+        assert_eq!(prefs.zoom_for("example.com"), 1.0);
+        assert!(prefs.zoom.is_empty());
+    }
+
+    #[test]
+    fn origins_carry_only_a_non_default_port() {
+        assert_eq!(origin_of("https://example.com/path?q=1").as_deref(), Some("https://example.com"));
+        assert_eq!(origin_of("https://user@example.com:8443/").as_deref(), Some("https://example.com:8443"));
+        assert_eq!(origin_of("http://EXAMPLE.com:80/").as_deref(), Some("http://example.com"));
+        assert_eq!(origin_of("about:blank"), None);
+        assert_eq!(host_of("https://example.com:8443/x").as_deref(), Some("example.com"));
     }
 
     #[test]

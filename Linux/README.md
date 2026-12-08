@@ -90,9 +90,16 @@ window on its own Wayland socket.
    (`Ctrl+Shift+H` to point, `Ctrl+Shift+Z` to bring back), with
    hidden things kept per site in `hidden.json` and reapplied
    before the page draws.
-6. **Next:** context menus, the site card, passwords through the
-   freedesktop Secret Service, and the import UI.
-7. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
+6. **Done:** page context menus (link, image, and media actions,
+   Hide Element, Inspect Element, Site Information), a tab
+   right-click menu, and the site card from the pill's lock: the
+   connection and its certificate, copy address, print, per-site
+   zoom (`Ctrl` `+`, `-`, `0`), the blocker and sound switches, and
+   per-site camera, microphone, location, and notification
+   permissions, asked about once and remembered.
+7. **Next:** passwords through the freedesktop Secret Service and
+   the import UI.
+8. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
 

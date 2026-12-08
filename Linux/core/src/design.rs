@@ -353,7 +353,16 @@ fn widget_rules() -> &'static str {
      button.search-panel-row { background: transparent; border: none; box-shadow: none; \
        padding: 6px 8px; border-radius: 8px; }\n\
      button.search-panel-row:hover { background-color: @search-greys-hover; }\n\
-     label.search-panel-caption { color: @search-greys-muted; font-size: 11px; }"
+     label.search-panel-caption { color: @search-greys-muted; font-size: 11px; }\
+     label.search-card-header { color: @search-greys-muted; font-size: 11px; font-weight: 600; }\
+     label.search-card-detail { color: @search-greys-muted; font-size: 11px; }\
+     label.search-card-rowlabel { color: @search-ink; font-size: 13px; }\
+     button.search-card-step { background: transparent; border: none; box-shadow: none; \
+       color: @search-ink; min-width: 22px; min-height: 20px; padding: 0; border-radius: 5px; }\
+     button.search-card-step:hover { background-color: @search-greys-hover; }\
+     togglebutton.search-card-choice { background: transparent; border: 1px solid @search-hairline; \
+       box-shadow: none; color: @search-ink; font-size: 12px; padding: 1px 8px; border-radius: 6px; }\
+     togglebutton.search-card-choice:checked { background-color: @search-greys-wash; }"
 }
 
 #[cfg(test)]

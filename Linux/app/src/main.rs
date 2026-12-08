@@ -55,6 +55,9 @@ struct TabState {
     loaded: bool,
     reading: bool,
     picking: bool,
+    // The last load failed on its certificate, so the lock shows
+    // the site as not secure.
+    tls_bad: bool,
     veil_sheet: Option<UserStyleSheet>,
     url: String,
     title: String,
@@ -73,6 +76,13 @@ struct State {
     find_entry: Entry,
     find_label: Label,
     bookmark_button: Button,
+    // The pill's leading button: the site card's door, its icon
+    // saying what the connection is worth.
+    lock_button: Button,
+    // The site card popover and the tab it is about.
+    site_card: Mutex<Option<(gtk4::Popover, String)>>,
+    // A tab right-click menu, kept until the next one replaces it.
+    tab_menu: Mutex<Option<gtk4::Widget>>,
     completion_model: gtk4::ListStore,
     // Keeps the design stylesheet provider alive and reloadable when
     // the system scheme changes.
@@ -451,6 +461,7 @@ fn select_tab(state: &Shared, id: &str) {
         state.entry.set_text(&url);
     }
     update_bookmark_icon(state);
+    update_lock_icon(state);
     if state.find_bar.is_visible() {
         run_find(state);
     }
@@ -526,6 +537,53 @@ fn add_tab(
         close.connect_clicked(move |_| close_tab(&state, &id_for_close));
     }
     {
+        // The tab's own menu, as the Mac's right-click on a tab is:
+        // reload, duplicate, the site card, and closing.
+        let state = state.clone();
+        let id_menu = id.clone();
+        let row_menu = row.clone();
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(3);
+        gesture.connect_pressed(move |_, _, x, y| {
+            select_tab(&state, &id_menu);
+            let group = gtk4::gio::SimpleActionGroup::new();
+            tabmenu_action(&group, "reload", &state, &id_menu, &|state, id| {
+                if let Some(web) = tab_web(state, id) {
+                    web.reload();
+                }
+            });
+            tabmenu_action(&group, "duplicate", &state, &id_menu, &|state, id| {
+                duplicate_tab(state, id);
+            });
+            tabmenu_action(&group, "site-info", &state, &id_menu, &|state, id| {
+                show_site_card(state, id);
+            });
+            tabmenu_action(&group, "close", &state, &id_menu, &|state, id| {
+                close_tab(state, id);
+            });
+            tabmenu_action(&group, "close-others", &state, &id_menu, &|state, id| {
+                close_others(state, id);
+            });
+            let menu = gtk4::gio::Menu::new();
+            for (label, action_name) in [
+                ("Reload Tab", "tabmenu.reload"),
+                ("Duplicate Tab", "tabmenu.duplicate"),
+                ("Site Information…", "tabmenu.site-info"),
+                ("Close Tab", "tabmenu.close"),
+                ("Close Others", "tabmenu.close-others"),
+            ] {
+                menu.append(Some(label), Some(action_name));
+            }
+            row_menu.insert_action_group("tabmenu", Some(&group));
+            let popover = gtk4::PopoverMenu::from_model(Some(&menu));
+            popover.set_parent(&row_menu);
+            popover.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            *state.tab_menu.lock().unwrap() = Some(popover.clone().upcast());
+            popover.popup();
+        });
+        row_box.add_controller(gesture);
+    }
+    {
         let state = state.clone();
         let id_title = id.clone();
         let label_title = label.clone();
@@ -560,10 +618,12 @@ fn add_tab(
                     let mut tabs = state.tabs.lock().unwrap();
                     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_load) {
                         tab.reading = false;
+                        tab.tls_bad = false;
                     }
                 }
                 let started_uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 apply_veil_sheet(&state, &id_load, &started_uri);
+                apply_site_settings(&state, &id_load, &started_uri);
             } else if event == webkit6::LoadEvent::Finished {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
@@ -584,9 +644,18 @@ fn add_tab(
                 if visible.as_deref() == Some(id_load.as_str()) {
                     entry.set_text(&page_url);
                     update_bookmark_icon(&state);
+                    update_lock_icon(&state);
                 }
                 record_history(&state, &id_load);
                 save_session(&state);
+                if let Ok(which) = std::env::var("SEARCH_LINUX_SHOW_CARD") {
+                    let page = match which.as_str() {
+                        "security" => CardPage::Security,
+                        "permissions" => CardPage::Permissions,
+                        _ => CardPage::Front,
+                    };
+                    show_site_card_page(&state, &id_load, page);
+                }
                 if std::env::var_os("SEARCH_LINUX_SHOW_READER").is_some() {
                     use std::sync::atomic::{AtomicBool, Ordering};
                     static DONE: AtomicBool = AtomicBool::new(false);
@@ -615,6 +684,154 @@ fn add_tab(
         }
     }
 
+    {
+        let state = state.clone();
+        let id_menu = id.clone();
+        web.connect_context_menu(move |web, menu, hit| {
+            let state = state.clone();
+            let id = id_menu.clone();
+            let web = web.clone();
+            let link = hit.link_uri().map(|uri| uri.to_string());
+            let image = hit.image_uri().map(|uri| uri.to_string());
+            let media = hit.media_uri().map(|uri| uri.to_string());
+            let mut had_target = false;
+            if let Some(uri) = &link {
+                had_target = true;
+                let state_open = state.clone();
+                let uri_open = uri.clone();
+                menu.append(&ctx_item(
+                    "search-open-link",
+                    "Open Link in New Tab",
+                    move || {
+                        add_tab(&state_open, &uri_open, "", false, true);
+                    },
+                ));
+                let state_private = state.clone();
+                let uri_private = uri.clone();
+                menu.append(&ctx_item(
+                    "search-open-private",
+                    "Open Link in Private Tab",
+                    move || {
+                        add_tab(&state_private, &uri_private, "", true, true);
+                    },
+                ));
+                let uri_copy = uri.clone();
+                menu.append(&ctx_item("search-copy-link", "Copy Link Address", move || {
+                    copy_text(&uri_copy);
+                }));
+            }
+            if let Some(uri) = &image {
+                had_target = true;
+                let uri_copy = uri.clone();
+                menu.append(&ctx_item("search-copy-image", "Copy Image Address", move || {
+                    copy_text(&uri_copy);
+                }));
+                let web_save = web.clone();
+                let uri_save = uri.clone();
+                menu.append(&ctx_item("search-save-image", "Save Image As…", move || {
+                    let _ = web_save.download_uri(&uri_save);
+                }));
+            }
+            if let Some(uri) = &media {
+                had_target = true;
+                let web_save = web.clone();
+                let uri_save = uri.clone();
+                menu.append(&ctx_item("search-save-media", "Save Media As…", move || {
+                    let _ = web_save.download_uri(&uri_save);
+                }));
+            }
+            if had_target {
+                menu.append(&webkit6::ContextMenuItem::new_separator());
+            }
+            if !hit.context_is_editable() {
+                let state_hide = state.clone();
+                let id_hide = id.clone();
+                menu.append(&ctx_item("search-hide-element", "Hide Element…", move || {
+                    let picking = {
+                        let tabs = state_hide.tabs.lock().unwrap();
+                        tabs.iter().find(|tab| tab.id == id_hide).map(|tab| tab.picking).unwrap_or(false)
+                    };
+                    if !picking {
+                        toggle_picking(&state_hide);
+                    }
+                }));
+            }
+            let extras = <WebView as webkit6::prelude::WebViewExt>::settings(&web)
+                .map(|settings| settings.property::<bool>("enable-developer-extras"))
+                .unwrap_or(false);
+            let has_inspect = menu
+                .items()
+                .iter()
+                .any(|item| item.stock_action() == webkit6::ContextMenuAction::InspectElement);
+            if extras && !has_inspect {
+                let web_inspect = web.clone();
+                menu.append(&ctx_item("search-inspect", "Inspect Element", move || {
+                    if let Some(inspector) = web_inspect.inspector() {
+                        inspector.show();
+                    }
+                }));
+            }
+            let state_card = state.clone();
+            let id_card = id.clone();
+            menu.append(&ctx_item("search-site-info", "Site Information…", move || {
+                show_site_card(&state_card, &id_card);
+            }));
+            true
+        });
+    }
+    {
+        let state = state.clone();
+        let id_perm = id.clone();
+        web.connect_permission_request(move |web, request| {
+            permission_decided(&state, &id_perm, web, request)
+        });
+    }
+    {
+        let state = state.clone();
+        let id_note = id.clone();
+        web.connect_show_notification(move |_, notification| {
+            let view_notification = gtk4::gio::Notification::new(&notification.title().unwrap_or_default());
+            if let Some(body) = notification.body() {
+                view_notification.set_body(Some(&body));
+            }
+            let tag = notification
+                .tag()
+                .map(|tag| tag.to_string())
+                .unwrap_or_else(|| format!("search-notification-{}", notification.id()));
+            if let Some(app) = state.window.application() {
+                app.send_notification(Some(&tag), &view_notification);
+            }
+            let state_click = state.clone();
+            let id_click = id_note.clone();
+            notification.connect_clicked(move |_| {
+                select_tab(&state_click, &id_click);
+                state_click.window.present();
+            });
+            true
+        });
+    }
+    {
+        let window = state.window.clone();
+        web.connect_print(move |_, operation| {
+            operation.run_dialog(Some(&window));
+            true
+        });
+    }
+    {
+        let state = state.clone();
+        let id_tls = id.clone();
+        web.connect_load_failed_with_tls_errors(move |_, _, _, _| {
+            {
+                let mut tabs = state.tabs.lock().unwrap();
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_tls) {
+                    tab.tls_bad = true;
+                }
+            }
+            update_lock_icon(&state);
+            false
+        });
+    }
+
     state.stack.add_named(&web, Some(&id));
     state.list.append(&row);
     state.tabs.lock().unwrap().push(TabState {
@@ -627,6 +844,7 @@ fn add_tab(
         loaded: false,
         reading: false,
         picking: false,
+        tls_bad: false,
         veil_sheet: None,
         url: url.to_string(),
         title: title.to_string(),
@@ -1466,6 +1684,748 @@ fn stored_panel_widgets(
     Some((popover, list_box?, search_entry?))
 }
 
+fn copy_text(text: &str) {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        display.clipboard().set_text(text);
+    }
+}
+
+/// One item for a page's context menu, backed by a plain action so
+/// it can carry the browser's own work into WebKit's menu.
+fn ctx_item(name: &str, label: &str, f: impl Fn() + 'static) -> webkit6::ContextMenuItem {
+    let action = gtk4::gio::SimpleAction::new(name, None);
+    action.connect_activate(move |_, _| f());
+    webkit6::ContextMenuItem::from_gaction(&action, label, None)
+}
+
+fn tab_web(state: &Shared, id: &str) -> Option<WebView> {
+    state
+        .tabs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|tab| tab.id == id)
+        .map(|tab| tab.web.clone())
+}
+
+fn tabmenu_action(
+    group: &gtk4::gio::SimpleActionGroup,
+    name: &'static str,
+    state: &Shared,
+    id: &str,
+    f: &'static (dyn Fn(&Shared, &str) + Send + Sync),
+) {
+    let simple = gtk4::gio::SimpleAction::new(name, None);
+    let state = state.clone();
+    let id = id.to_string();
+    simple.connect_activate(move |_, _| f(&state, &id));
+    group.add_action(&simple);
+}
+
+fn duplicate_tab(state: &Shared, id: &str) {
+    let found = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| (tab.url.clone(), tab.title.clone(), tab.private))
+    };
+    if let Some((url, title, private)) = found {
+        add_tab(state, &url, &title, private, true);
+    }
+}
+
+fn close_others(state: &Shared, id: &str) {
+    let others: Vec<String> = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().filter(|tab| tab.id != id).map(|tab| tab.id.clone()).collect()
+    };
+    for other in others {
+        close_tab(state, &other);
+    }
+}
+
+/// The pill's lock, saying what the front page's connection is
+/// worth. Hidden where there is no http or https page.
+fn update_lock_icon(state: &Shared) {
+    let Some(id) = current_tab_id(state) else {
+        return;
+    };
+    let (url, tls_bad) = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| (tab.url.clone(), tab.tls_bad))
+            .unwrap_or_default()
+    };
+    if url.starts_with("https://") && !tls_bad {
+        state.lock_button.set_icon_name("channel-secure-symbolic");
+        state.lock_button.set_visible(true);
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        state.lock_button.set_icon_name("channel-insecure-symbolic");
+        state.lock_button.set_visible(true);
+    } else {
+        state.lock_button.set_visible(false);
+    }
+}
+
+fn tab_zoom_level(state: &Shared, id: &str) -> f64 {
+    tab_web(state, id).map(|web| web.zoom_level()).unwrap_or(1.0)
+}
+
+fn set_tab_zoom(state: &Shared, id: &str, level: f64) {
+    let level = level.clamp(0.25, 5.0);
+    let (web, host, private) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        (
+            tab.web.clone(),
+            search_core::prefs::host_of(&tab.url),
+            tab.private,
+        )
+    };
+    web.set_zoom_level(level);
+    if !private {
+        if let Some(host) = host {
+            let mut prefs = state.prefs.lock().unwrap();
+            prefs.set_zoom(&host, level);
+            prefs.save(&state.prefs_path);
+        }
+    }
+}
+
+fn zoom_step(state: &Shared, id: &str, factor: f64) {
+    let level = tab_zoom_level(state, id) * factor;
+    set_tab_zoom(state, id, level);
+}
+
+/// What a fresh page inherits from its site: the remembered size,
+/// and whether it may play sound by itself. A private tab keeps
+/// neither, as on the Mac.
+fn apply_site_settings(state: &Shared, tab_id: &str, uri: &str) {
+    let (web, private) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.web.clone(), tab.private)
+    };
+    if private {
+        return;
+    }
+    let Some(host) = search_core::prefs::host_of(uri) else {
+        return;
+    };
+    let (zoom, allowed) = {
+        let prefs = state.prefs.lock().unwrap();
+        (prefs.zoom_for(&host), prefs.autoplay_allowed(&host))
+    };
+    if (web.zoom_level() - zoom).abs() > 0.001 {
+        web.set_zoom_level(zoom);
+    }
+    if let Some(settings) = <WebView as webkit6::prelude::WebViewExt>::settings(&web) {
+        settings.set_media_playback_requires_user_gesture(!allowed);
+    }
+}
+
+/// The site the tab is on, as a person says it: the host without
+/// its www, or what the page is when it has no host.
+fn site_name(url: &str) -> String {
+    if let Some(host) = search_core::prefs::host_of(url) {
+        return host.strip_prefix("www.").unwrap_or(&host).to_string();
+    }
+    if url.starts_with("file://") {
+        return "File".to_string();
+    }
+    url.split(':').next().unwrap_or(url).to_string()
+}
+
+/// What there is to say about the connection: its title and what
+/// it means, in the Mac card's words.
+fn safety_for(url: &str, tls_bad: bool) -> Option<(&'static str, &'static str)> {
+    if url.starts_with("https://") {
+        if tls_bad {
+            Some((
+                "Connection is not secure",
+                "This site's certificate isn't trusted by this computer. Someone could be reading what you send.",
+            ))
+        } else {
+            Some((
+                "Connection is secure",
+                "Your information (for example, passwords or credit card numbers) is private when it is sent to this site.",
+            ))
+        }
+    } else if url.starts_with("http://") {
+        Some((
+            "Connection is not secure",
+            "Don't enter passwords or credit card numbers here: anything sent to this site can be read on the way.",
+        ))
+    } else {
+        None
+    }
+}
+
+/// A page asking for a device, a place, or the right to notify:
+/// allowed or refused as the site card decided, asked once when
+/// it has not, and never remembered for a private tab.
+fn permission_decided(
+    state: &Shared,
+    tab_id: &str,
+    web: &WebView,
+    request: &webkit6::PermissionRequest,
+) -> bool {
+    let uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+    let Some(origin) = search_core::prefs::origin_of(&uri) else {
+        request.deny();
+        return true;
+    };
+    let kinds: Vec<(&'static str, &'static str)> =
+        if let Some(media) = request.downcast_ref::<webkit6::UserMediaPermissionRequest>() {
+            let mut kinds = Vec::new();
+            if media.is_for_video_device() {
+                kinds.push(("camera", "Camera"));
+            }
+            if media.is_for_audio_device() {
+                kinds.push(("microphone", "Microphone"));
+            }
+            kinds
+        } else if request.downcast_ref::<webkit6::GeolocationPermissionRequest>().is_some() {
+            vec![("location", "Location")]
+        } else if request.downcast_ref::<webkit6::NotificationPermissionRequest>().is_some() {
+            vec![("notifications", "Notifications")]
+        } else {
+            request.deny();
+            return true;
+        };
+    if kinds.is_empty() {
+        request.deny();
+        return true;
+    }
+    let private = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.private).unwrap_or(false)
+    };
+    let (notifications_on, decided) = {
+        let prefs = state.prefs.lock().unwrap();
+        let decided = kinds
+            .iter()
+            .map(|(kind, _)| prefs.site_permission(&origin, kind))
+            .collect::<Vec<_>>();
+        (prefs.site_notifications, decided)
+    };
+    if kinds.iter().any(|(kind, _)| *kind == "notifications") && !notifications_on {
+        request.deny();
+        return true;
+    }
+    if decided.iter().all(|choice| *choice == Some(true)) {
+        request.allow();
+        return true;
+    }
+    if decided.iter().any(|choice| *choice == Some(false)) {
+        request.deny();
+        return true;
+    }
+    let what = kinds
+        .iter()
+        .map(|(_, label)| label.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let host = origin.split("://").nth(1).unwrap_or(&origin).to_string();
+    let dialog = gtk4::AlertDialog::builder().build();
+    dialog.set_message(&format!("{host} wants to use your {what}"));
+    dialog.set_buttons(&["Refuse", "Allow"]);
+    dialog.set_cancel_button(0);
+    dialog.set_default_button(0);
+    let state_ask = state.clone();
+    let origin_ask = origin.clone();
+    let kinds_ask: Vec<String> = kinds.iter().map(|(kind, _)| kind.to_string()).collect();
+    let request = request.clone();
+    dialog.choose(
+        Some(&state.window),
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let allowed = result == Ok(1);
+            if allowed {
+                request.allow();
+            } else {
+                request.deny();
+            }
+            if !private {
+                let mut prefs = state_ask.prefs.lock().unwrap();
+                for kind in &kinds_ask {
+                    prefs.set_site_permission(&origin_ask, kind, Some(allowed));
+                }
+                prefs.save(&state_ask.prefs_path);
+            }
+        },
+    );
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardPage {
+    Front,
+    Security,
+    Permissions,
+}
+
+fn card_popover(state: &Shared) -> Option<(gtk4::Popover, String)> {
+    state.site_card.lock().unwrap().clone()
+}
+
+/// The card under the address, about one tab. Shown again puts it
+/// away, as the Mac's does.
+fn show_site_card(state: &Shared, tab_id: &str) {
+    let showing = match card_popover(state) {
+        Some((popover, owner)) => owner == tab_id && popover.is_visible(),
+        None => false,
+    };
+    if showing {
+        if let Some((popover, _)) = card_popover(state) {
+            popover.popdown();
+        }
+        return;
+    }
+    show_site_card_page(state, tab_id, CardPage::Front);
+}
+
+fn show_site_card_page(state: &Shared, tab_id: &str, page: CardPage) {
+    let popover = match card_popover(state) {
+        Some((popover, _)) => popover,
+        None => {
+            let popover = gtk4::Popover::new();
+            popover.set_parent(&state.pill.clone().upcast::<gtk4::Widget>());
+            popover.set_position(gtk4::PositionType::Bottom);
+            *state.site_card.lock().unwrap() = Some((popover.clone(), tab_id.to_string()));
+            popover
+        }
+    };
+    *state.site_card.lock().unwrap() = Some((popover.clone(), tab_id.to_string()));
+    let content = build_card(state, tab_id, page);
+    popover.set_child(Some(&content));
+    state.pill.set_visible(true);
+    popover.popup();
+}
+
+fn card_header(text: &str) -> Label {
+    let label = Label::new(Some(text));
+    label.add_css_class("search-card-header");
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label
+}
+
+fn card_row(text: &str, f: impl Fn() + 'static) -> Button {
+    let button = Button::new();
+    button.add_css_class("search-panel-row");
+    button.set_hexpand(true);
+    let label = Label::new(Some(text));
+    label.add_css_class("search-card-rowlabel");
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    button.set_child(Some(&label));
+    button.connect_clicked(move |_| f());
+    button
+}
+
+fn card_switch_row(text: &str, active: bool) -> (GtkBox, gtk4::Switch, Label) {
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.set_margin_start(10);
+    row.set_margin_end(10);
+    let label = Label::new(Some(text));
+    label.add_css_class("search-card-rowlabel");
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    let hint = Label::new(None);
+    hint.add_css_class("search-panel-caption");
+    hint.set_visible(false);
+    let switch = gtk4::Switch::new();
+    switch.set_active(active);
+    switch.set_valign(gtk4::Align::Center);
+    row.append(&label);
+    row.append(&hint);
+    row.append(&switch);
+    (row, switch, hint)
+}
+
+/// A paragraph laid out at the card's width, one label per line:
+/// a wrapped GtkLabel still measures to its longest line, which
+/// stretches the popover instead of wrapping.
+fn wrapped_note(text: &str) -> GtkBox {
+    let column = GtkBox::new(Orientation::Vertical, 0);
+    column.set_margin_start(10);
+    column.set_margin_end(10);
+    let mut line = String::new();
+    let mut flush = |line: &mut String, column: &GtkBox| {
+        if line.is_empty() {
+            return;
+        }
+        let label = Label::new(Some(line.as_str()));
+        label.add_css_class("search-card-detail");
+        label.set_xalign(0.0);
+        column.append(&label);
+        line.clear();
+    };
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.len() + 1 + word.len() > 36 {
+            flush(&mut line, &column);
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    flush(&mut line, &column);
+    column
+}
+
+fn build_card(state: &Shared, tab_id: &str, page: CardPage) -> GtkBox {
+    let (url, tls_bad, private) = {
+        let tabs = state.tabs.lock().unwrap();
+        let tab = tabs.iter().find(|tab| tab.id == tab_id);
+        tab.map(|tab| (tab.url.clone(), tab.tls_bad, tab.private))
+            .unwrap_or_default()
+    };
+    let host = search_core::prefs::host_of(&url);
+    let origin = search_core::prefs::origin_of(&url);
+    let content = GtkBox::new(Orientation::Vertical, 4);
+    content.set_margin_start(4);
+    content.set_margin_end(4);
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_size_request(240, -1);
+
+    match page {
+        CardPage::Security => {
+            let _ = &private;
+            content.append(&card_header(&site_name(&url)));
+            if let Some((title, detail)) = safety_for(&url, tls_bad) {
+                let title_label = Label::new(Some(title));
+                title_label.add_css_class("search-card-rowlabel");
+                title_label.set_xalign(0.0);
+                title_label.set_hexpand(true);
+                title_label.set_margin_start(10);
+                title_label.set_margin_end(10);
+                content.append(&title_label);
+                let note = wrapped_note(detail);
+                note.set_margin_bottom(4);
+                content.append(&note);
+            }
+            if url.starts_with("https://") {
+                let state_cert = state.clone();
+                let id_cert = tab_id.to_string();
+                let cert_label = if tls_bad {
+                    "Show Certificate (Not Valid)…"
+                } else {
+                    "Show Certificate…"
+                };
+                content.append(&card_row(cert_label, move || {
+                    if let Some((popover, _)) = card_popover(&state_cert) {
+                        popover.popdown();
+                    }
+                    show_certificate(&state_cert, &id_cert);
+                }));
+            }
+        }
+        CardPage::Permissions => {
+            if let Some(origin) = &origin {
+                content.append(&card_header(origin));
+                if private {
+                    let note = wrapped_note("Permissions aren't saved in a private tab.");
+                    note.set_margin_top(4);
+                    note.set_margin_bottom(6);
+                    content.append(&note);
+                } else {
+                    let notifications_on = state.prefs.lock().unwrap().site_notifications;
+                    for (kind, label) in [
+                        ("camera", "Camera"),
+                        ("microphone", "Microphone"),
+                        ("location", "Location"),
+                        ("notifications", "Notifications"),
+                    ] {
+                        let row = GtkBox::new(Orientation::Horizontal, 6);
+                        row.set_margin_start(10);
+                        row.set_margin_end(10);
+                        let kind_label = Label::new(Some(label));
+                        kind_label.add_css_class("search-card-rowlabel");
+                        kind_label.set_xalign(0.0);
+                        kind_label.set_hexpand(true);
+                        row.append(&kind_label);
+                        let current = state
+                            .prefs
+                            .lock()
+                            .unwrap()
+                            .site_permission(origin, kind);
+                        let mut previous: Option<gtk4::ToggleButton> = None;
+                        for (choice, value) in [
+                            ("Ask", None),
+                            ("Allow", Some(true)),
+                            ("Refuse", Some(false)),
+                        ] {
+                            let toggle = gtk4::ToggleButton::with_label(choice);
+                            toggle.add_css_class("search-card-choice");
+                            if let Some(previous) = &previous {
+                                toggle.set_group(Some(previous));
+                            }
+                            toggle.set_active(current == value);
+                            if kind == "notifications" && !notifications_on {
+                                toggle.set_sensitive(false);
+                            }
+                            previous = Some(toggle.clone());
+                            let state_choice = state.clone();
+                            let origin_choice = origin.clone();
+                            let kind_choice = kind.to_string();
+                            toggle.connect_toggled(move |button| {
+                                if button.is_active() {
+                                    let mut prefs = state_choice.prefs.lock().unwrap();
+                                    prefs.set_site_permission(&origin_choice, &kind_choice, value);
+                                    prefs.save(&state_choice.prefs_path);
+                                }
+                            });
+                            row.append(&toggle);
+                        }
+                        content.append(&row);
+                    }
+                    if !notifications_on {
+                        content.append(&wrapped_note(
+                            "Notifications are off in Settings › Privacy.",
+                        ));
+                    }
+                }
+            }
+        }
+        CardPage::Front => {
+            content.append(&card_header(&site_name(&url)));
+            if let Some((title, _)) = safety_for(&url, tls_bad) {
+                let state_deep = state.clone();
+                let id_deep = tab_id.to_string();
+                content.append(&card_row(title, move || {
+                    show_site_card_page(&state_deep, &id_deep, CardPage::Security);
+                }));
+            }
+            let copy_url = url.clone();
+            let state_copy = state.clone();
+            content.append(&card_row("Copy Address", move || {
+                copy_text(&copy_url);
+                if let Some((popover, _)) = card_popover(&state_copy) {
+                    popover.popdown();
+                }
+            }));
+            content.append(&gtk4::Separator::new(Orientation::Horizontal));
+            {
+                let state_print = state.clone();
+                let id_print = tab_id.to_string();
+                content.append(&card_row("Print…", move || {
+                    if let Some((popover, _)) = card_popover(&state_print) {
+                        popover.popdown();
+                    }
+                    if let Some(web) = tab_web(&state_print, &id_print) {
+                        web.evaluate_javascript(
+                            "window.print();",
+                            None,
+                            None,
+                            None::<&gtk4::gio::Cancellable>,
+                            |_| {},
+                        );
+                    }
+                }));
+            }
+            // Zoom, as a menu puts a control on one of its lines:
+            // the name, the steps, and the number for actual size.
+            let zoom_row = GtkBox::new(Orientation::Horizontal, 6);
+            zoom_row.set_margin_start(10);
+            zoom_row.set_margin_end(6);
+            let zoom_label = Label::new(Some("Zoom"));
+            zoom_label.add_css_class("search-card-rowlabel");
+            zoom_label.set_xalign(0.0);
+            zoom_label.set_hexpand(true);
+            zoom_row.append(&zoom_label);
+            let percent = Button::with_label(&format!(
+                "{}%",
+                (tab_zoom_level(state, tab_id) * 100.0).round() as i32
+            ));
+            percent.add_css_class("search-card-step");
+            percent.set_tooltip_text(Some("Actual Size"));
+            {
+                let state_reset = state.clone();
+                let id_reset = tab_id.to_string();
+                let percent_reset = percent.clone();
+                percent.connect_clicked(move |_| {
+                    set_tab_zoom(&state_reset, &id_reset, 1.0);
+                    percent_reset.set_label("100%");
+                });
+            }
+            let minus = Button::with_label("−");
+            minus.add_css_class("search-card-step");
+            minus.set_tooltip_text(Some("Zoom Out"));
+            {
+                let state_step = state.clone();
+                let id_step = tab_id.to_string();
+                let percent_step = percent.clone();
+                minus.connect_clicked(move |_| {
+                    zoom_step(&state_step, &id_step, 1.0 / 1.1);
+                    percent_step.set_label(&format!(
+                        "{}%",
+                        (tab_zoom_level(&state_step, &id_step) * 100.0).round() as i32
+                    ));
+                });
+            }
+            let plus = Button::with_label("+");
+            plus.add_css_class("search-card-step");
+            plus.set_tooltip_text(Some("Zoom In"));
+            {
+                let state_step = state.clone();
+                let id_step = tab_id.to_string();
+                let percent_step = percent.clone();
+                plus.connect_clicked(move |_| {
+                    zoom_step(&state_step, &id_step, 1.1);
+                    percent_step.set_label(&format!(
+                        "{}%",
+                        (tab_zoom_level(&state_step, &id_step) * 100.0).round() as i32
+                    ));
+                });
+            }
+            zoom_row.append(&minus);
+            zoom_row.append(&percent);
+            zoom_row.append(&plus);
+            content.append(&zoom_row);
+
+            if !private && state.prefs.lock().unwrap().blocker_enabled {
+                if let Some(host) = &host {
+                    let paused = state.prefs.lock().unwrap().blocker_paused_on(host);
+                    let (row, switch, _hint) =
+                        card_switch_row("Block Ads and Trackers", !paused);
+                    let state_block = state.clone();
+                    let id_block = tab_id.to_string();
+                    let host_block = host.clone();
+                    switch.connect_active_notify(move |switch| {
+                        let on = switch.is_active();
+                        {
+                            let mut prefs = state_block.prefs.lock().unwrap();
+                            if on {
+                                prefs.blocker_paused.retain(|paused| paused != &host_block);
+                            } else if !prefs.blocker_paused.contains(&host_block) {
+                                prefs.blocker_paused.push(host_block.clone());
+                            }
+                            prefs.save(&state_block.prefs_path);
+                        }
+                        if let Some(web) = tab_web(&state_block, &id_block) {
+                            web.reload();
+                        }
+                    });
+                    content.append(&row);
+                }
+            }
+            if origin.is_some() && host.is_some() {
+                let state_perm = state.clone();
+                let id_perm = tab_id.to_string();
+                content.append(&card_row("Site Permissions", move || {
+                    show_site_card_page(&state_perm, &id_perm, CardPage::Permissions);
+                }));
+            }
+            if !private {
+                if let Some(host) = &host {
+                    let allowed = state.prefs.lock().unwrap().autoplay_allowed(host);
+                    let (row, switch, hint) = card_switch_row("Play Sound by Itself", allowed);
+                    let state_sound = state.clone();
+                    let host_sound = host.clone();
+                    switch.connect_active_notify(move |switch| {
+                        let on = switch.is_active();
+                        {
+                            let mut prefs = state_sound.prefs.lock().unwrap();
+                            prefs.set_autoplay(&host_sound, on);
+                            prefs.save(&state_sound.prefs_path);
+                        }
+                        hint.set_text("from the next page");
+                        hint.set_visible(true);
+                    });
+                    content.append(&row);
+                }
+            }
+        }
+    }
+    {
+        // Back, from one step in; on the front page this closes
+        // nothing and is simply absent (added only below).
+        if page != CardPage::Front {
+            let state_back = state.clone();
+            let id_back = tab_id.to_string();
+            let back_page = if page == CardPage::Security {
+                "Back"
+            } else {
+                "Back"
+            };
+            content.append(&card_row(back_page, move || {
+                show_site_card_page(&state_back, &id_back, CardPage::Front);
+            }));
+        }
+    }
+    content
+}
+
+/// The system's word on a site's certificate, in a dialog of its
+/// own: who it was issued to and by, and whether it is trusted.
+fn show_certificate(state: &Shared, tab_id: &str) {
+    let url = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default()
+    };
+    let Some(host) = search_core::prefs::host_of(&url) else {
+        return;
+    };
+    let port = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|authority| authority.rsplit(':').next())
+        .filter(|text| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|text| text.parse::<u16>().ok())
+        .unwrap_or(443);
+    let window = state.window.clone();
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        let text = fetch_cert_text(&host, port).await;
+        let dialog = gtk4::AlertDialog::builder().build();
+        dialog.set_message("Certificate");
+        dialog.set_detail(&text);
+        dialog.set_buttons(&["Close"]);
+        dialog.set_default_button(0);
+        dialog.show(Some(&window));
+    });
+}
+
+async fn fetch_cert_text(host: &str, port: u16) -> String {
+    use gtk4::gio::prelude::*;
+    let client = gtk4::gio::SocketClient::new();
+    let address = gtk4::gio::NetworkAddress::new(host, port);
+    let Ok(stream) = client.connect_future(&address).await else {
+        return "The certificate couldn't be fetched.".to_string();
+    };
+    let Ok(tls) = gtk4::gio::TlsClientConnection::new(&stream, Some(&address)) else {
+        return "The certificate couldn't be fetched.".to_string();
+    };
+    tls.set_property("validation-flags", &gtk4::gio::TlsCertificateFlags::empty());
+    let _ = tls.handshake_future(gtk4::glib::Priority::DEFAULT).await;
+    let Some(cert) = tls.peer_certificate() else {
+        return "This site presented no certificate.".to_string();
+    };
+    let subject = cert.property::<String>("subject-name");
+    let issuer = cert.property::<String>("issuer-name");
+    let serial = cert.property::<String>("serial-number");
+    let trusted = tls.peer_certificate_errors().is_empty();
+    format!(
+        "Issued to: {subject}\nIssued by: {issuer}\nSerial number: {serial}\n{}",
+        if trusted {
+            "This certificate is trusted."
+        } else {
+            "This certificate has problems."
+        }
+    )
+}
+
 fn toggle_panel(state: &Shared, kind: PanelKind, parent: &Button) {
     let (popover, list, search) = match stored_panel_widgets(state, kind) {
         Some(found) => found,
@@ -1855,6 +2815,10 @@ fn build_ui(app: &Application) {
     pill.set_halign(gtk4::Align::Center);
     pill.set_valign(gtk4::Align::Start);
     pill.set_margin_top(10);
+    let lock_button = Button::from_icon_name("channel-secure-symbolic");
+    lock_button.add_css_class("search-door");
+    lock_button.set_tooltip_text(Some("Site information"));
+    lock_button.set_visible(false);
     let entry = Entry::new();
     entry.add_css_class("search-entry-plain");
     entry.set_size_request(search_core::design::metrics::FIELD_WIDTH as i32, -1);
@@ -1865,6 +2829,7 @@ fn build_ui(app: &Application) {
     let reader_button = Button::with_label("Reader");
     reader_button.add_css_class("search-door");
     reader_button.set_tooltip_text(Some("Reader mode"));
+    pill.append(&lock_button);
     pill.append(&entry);
     pill.append(&reader_button);
     pill.append(&bookmark_button);
@@ -1933,6 +2898,9 @@ fn build_ui(app: &Application) {
         find_entry: find_entry.clone(),
         find_label,
         bookmark_button: bookmark_button.clone(),
+        lock_button: lock_button.clone(),
+        site_card: Mutex::new(None),
+        tab_menu: Mutex::new(None),
         completion_model,
         css: css_provider.clone(),
         tabs: Mutex::new(Vec::new()),
@@ -1999,6 +2967,14 @@ fn build_ui(app: &Application) {
                 web.load_uri(&target);
             }
             state.pill.set_visible(false);
+        });
+    }
+    {
+        let state = state.clone();
+        lock_button.connect_clicked(move |_| {
+            if let Some(id) = current_tab_id(&state) {
+                show_site_card(&state, &id);
+            }
         });
     }
     {
@@ -2158,6 +3134,12 @@ fn build_ui(app: &Application) {
                 undo_veil(&state);
                 return Propagation::Stop;
             }
+            if Key::from_name("0").as_ref() == Some(&key) {
+                if let Some(id) = current_tab_id(&state) {
+                    set_tab_zoom(&state, &id, 1.0);
+                }
+                return Propagation::Stop;
+            }
             match key {
                 Key::L => {
                     state.pill.set_visible(true);
@@ -2185,6 +3167,18 @@ fn build_ui(app: &Application) {
                 }
                 Key::comma => {
                     open_settings(&state);
+                    Propagation::Stop
+                }
+                Key::equal | Key::plus => {
+                    if let Some(id) = current_tab_id(&state) {
+                        zoom_step(&state, &id, 1.1);
+                    }
+                    Propagation::Stop
+                }
+                Key::minus => {
+                    if let Some(id) = current_tab_id(&state) {
+                        zoom_step(&state, &id, 1.0 / 1.1);
+                    }
                     Propagation::Stop
                 }
                 _ => Propagation::Proceed,
