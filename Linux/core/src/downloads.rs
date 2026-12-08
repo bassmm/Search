@@ -60,6 +60,11 @@ impl Store {
         })
     }
 
+    /// Whether anything is still arriving.
+    pub fn any_in_progress(&self) -> bool {
+        self.records.iter().any(|record| record.state == DownloadState::InProgress)
+    }
+
     pub fn save(&self, path: &Path) {
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
             let _ = crate::paths::write_atomic(path, &bytes);

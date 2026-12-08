@@ -68,11 +68,22 @@ pub struct Prefs {
     /// that agrees with the measuring is not kept.
     #[serde(default)]
     pub dusk_sites: std::collections::BTreeMap<String, bool>,
-    /// Sites kept awake from their site card: never put to sleep
-    /// when tab sleeping arrives. Stored now so the choice is
-    /// kept, as on the Mac.
+    /// Sites kept awake from their site card: never put to sleep,
+    /// as on the Mac.
     #[serde(default)]
     pub awake_sites: Vec<String>,
+    /// Whether tabs left alone are put to sleep at all
+    /// (Settings › Tabs on the Mac). On unless turned off.
+    #[serde(default = "default_true")]
+    pub sleeps_tabs: bool,
+    /// How soon tabs sleep, as chosen: "later", "normal", or
+    /// "sooner" — the Mac's SleepPace raw values.
+    #[serde(default = "default_pace")]
+    pub sleep_pace: String,
+}
+
+fn default_pace() -> String {
+    "normal".to_string()
 }
 
 fn default_true() -> bool {
@@ -98,6 +109,8 @@ impl Default for Prefs {
             dusk: false,
             dusk_sites: Default::default(),
             awake_sites: Vec::new(),
+            sleeps_tabs: true,
+            sleep_pace: default_pace(),
         }
     }
 }
@@ -186,6 +199,18 @@ impl Prefs {
             None => {
                 self.dusk_sites.remove(host);
             }
+        }
+    }
+
+    /// How long a tab may be left alone before it sleeps, in
+    /// seconds: two hours Later, half an hour Normal, ten minutes
+    /// Sooner — the Mac's SleepPace waits. An unrecognised pace
+    /// reads as Normal.
+    pub fn sleep_after_secs(&self) -> u64 {
+        match self.sleep_pace.as_str() {
+            "later" => 2 * 60 * 60,
+            "sooner" => 10 * 60,
+            _ => 30 * 60,
         }
     }
 
@@ -291,6 +316,8 @@ mod tests {
             dusk: true,
             dusk_sites: [("example.com".into(), false)].into_iter().collect(),
             awake_sites: vec!["example.com".into()],
+            sleeps_tabs: false,
+            sleep_pace: "sooner".into(),
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);
@@ -321,6 +348,19 @@ mod tests {
         prefs.set_zoom("example.com", 1.0);
         assert_eq!(prefs.zoom_for("example.com"), 1.0);
         assert!(prefs.zoom.is_empty());
+    }
+
+    #[test]
+    fn sleep_pace_waits_match_the_mac() {
+        let mut prefs = Prefs::default();
+        assert!(prefs.sleeps_tabs);
+        assert_eq!(prefs.sleep_after_secs(), 30 * 60);
+        prefs.sleep_pace = "later".into();
+        assert_eq!(prefs.sleep_after_secs(), 2 * 60 * 60);
+        prefs.sleep_pace = "sooner".into();
+        assert_eq!(prefs.sleep_after_secs(), 10 * 60);
+        prefs.sleep_pace = "whenever".into();
+        assert_eq!(prefs.sleep_after_secs(), 30 * 60);
     }
 
     #[test]
