@@ -20,7 +20,7 @@ use gtk4::glib::Propagation;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, Entry, EntryCompletion, EventControllerKey,
-    HeaderBar, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow, Stack,
+    Label, ListBox, ListBoxRow, Orientation, ScrolledWindow, Stack,
 };
 use search_core::bookmarks::Bookmarks;
 use search_core::design::Look;
@@ -41,10 +41,11 @@ struct TabState {
     id: String,
     web: WebView,
     row: ListBoxRow,
-    // Keeps the title label reachable for later tab work (favicon,
-    // unread dot); the row hierarchy owns the widget itself.
+    // Keeps the title label reachable for later tab work (unread dot);
+    // the row hierarchy owns the widget itself.
     #[allow(dead_code)]
     label: Label,
+    mark: Label,
     private: bool,
     loaded: bool,
     url: String,
@@ -60,6 +61,7 @@ struct State {
     list: ListBox,
     entry: Entry,
     find_bar: GtkBox,
+    pill: GtkBox,
     find_entry: Entry,
     find_label: Label,
     bookmark_button: Button,
@@ -302,6 +304,7 @@ fn run_find(state: &Shared) {
 }
 
 fn show_find(state: &Shared) {
+    state.pill.set_visible(false);
     state.find_bar.set_visible(true);
     run_find(state);
     state.find_entry.grab_focus();
@@ -321,6 +324,17 @@ fn next_id() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The letter shown in a tab's mark until its favicon arrives: the
+/// first letter of the title, else of the host.
+fn mark_text(title: &str, url: &str) -> String {
+    for source in [title, url] {
+        if let Some(ch) = source.chars().find(|c| c.is_alphanumeric()) {
+            return ch.to_uppercase().collect();
+        }
+    }
+    "\u{2022}".to_string()
 }
 
 fn tab_display(title: &str, url: &str, private: bool) -> String {
@@ -399,6 +413,10 @@ fn add_tab(
 
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
+    let mark = Label::new(Some(&mark_text(title, url)));
+    mark.add_css_class("search-tab-mark");
+    mark.set_valign(gtk4::Align::Center);
+    row_box.append(&mark);
     let label = Label::new(Some(&tab_display(title, url, private)));
     label.add_css_class("search-tab-title");
     label.set_hexpand(true);
@@ -431,6 +449,7 @@ fn add_tab(
             {
                 let mut tabs = state.tabs.lock().unwrap();
                 if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_title) {
+                    tab.mark.set_text(&mark_text(&title, &tab.url));
                     tab.title = title;
                 }
             }
@@ -454,6 +473,7 @@ fn add_tab(
                             tab.title = page_title.clone();
                         }
                         tab.loaded = true;
+                        tab.mark.set_text(&mark_text(&tab.title, &tab.url));
                         tab.label
                             .set_text(&tab_display(&tab.title, &tab.url, tab.private));
                     }
@@ -493,6 +513,7 @@ fn add_tab(
         web: web.clone(),
         row,
         label,
+        mark: mark.clone(),
         private,
         loaded: false,
         url: url.to_string(),
@@ -612,6 +633,7 @@ fn set_blocker_enabled(state: &Shared, enabled: bool) {
 
 fn settings_page(title: &str, caption: &str) -> GtkBox {
     let page = GtkBox::new(Orientation::Vertical, 12);
+    page.add_css_class("search-settings-page");
     let pad = search_core::design::metrics::SETTINGS_PAD as i32;
     page.set_margin_start(pad);
     page.set_margin_end(pad);
@@ -842,29 +864,63 @@ fn build_ui(app: &Application) {
         .build();
     window.add_css_class("search-app");
 
-    let header = HeaderBar::new();
-    header.add_css_class("search-helm");
+    // The titlebar strip holds the traffic lights and the helm doors
+    // over the sidebar's width, as on the Mac, and drags the window
+    // everywhere else. There is no header bar across the page, and
+    // the address field floats over the page when summoned.
+    let titlebar = GtkBox::new(Orientation::Horizontal, 0);
+    let helm = GtkBox::new(Orientation::Horizontal, 6);
+    helm.set_size_request(
+        search_core::design::metrics::SIDE as i32,
+        search_core::design::metrics::STRIP as i32,
+    );
+    helm.set_margin_start(search_core::design::metrics::TRAFFIC_LEAD as i32);
+    let close_light = Button::with_label("\u{d7}");
+    let min_light = Button::with_label("\u{2013}");
+    let max_light = Button::with_label("+");
+    for (light, class) in [
+        (&close_light, "search-light-close"),
+        (&min_light, "search-light-min"),
+        (&max_light, "search-light-max"),
+    ] {
+        light.add_css_class("search-traffic");
+        light.add_css_class(class);
+        light.set_valign(gtk4::Align::Center);
+        helm.append(light);
+    }
     let back = Button::from_icon_name("go-previous-symbolic");
     let forward = Button::from_icon_name("go-next-symbolic");
     let reload = Button::from_icon_name("view-refresh-symbolic");
-    let entry = Entry::new();
-    entry.add_css_class("search-entry");
-    entry.set_hexpand(true);
-    entry.set_placeholder_text(Some("Search or enter address"));
-    let bookmark_button = Button::from_icon_name("non-starred-symbolic");
-    bookmark_button.set_tooltip_text(Some("Bookmark this page"));
-    let new_tab_button = Button::from_icon_name("tab-new-symbolic");
-    new_tab_button.set_tooltip_text(Some("New Tab"));
-    for door in [&back, &forward, &reload, &bookmark_button, &new_tab_button] {
+    for door in [&back, &forward, &reload] {
         door.add_css_class("search-door");
+        door.set_valign(gtk4::Align::Center);
     }
-    header.pack_start(&back);
-    header.pack_start(&forward);
-    header.pack_start(&reload);
-    header.set_title_widget(Some(&entry));
-    header.pack_end(&bookmark_button);
-    header.pack_end(&new_tab_button);
-    window.set_titlebar(Some(&header));
+    helm.append(&back);
+    helm.append(&forward);
+    helm.append(&reload);
+    titlebar.append(&helm);
+    let drag = GtkBox::new(Orientation::Horizontal, 0);
+    drag.set_hexpand(true);
+    titlebar.append(&drag);
+    window.set_titlebar(Some(&titlebar));
+    {
+        let window = window.clone();
+        close_light.connect_clicked(move |_| window.close());
+    }
+    {
+        let window = window.clone();
+        min_light.connect_clicked(move |_| window.minimize());
+    }
+    {
+        let window = window.clone();
+        max_light.connect_clicked(move |_| {
+            if window.is_maximized() {
+                window.unmaximize();
+            } else {
+                window.maximize();
+            }
+        });
+    }
 
     let body = GtkBox::new(Orientation::Horizontal, 0);
     let sidebar = GtkBox::new(Orientation::Vertical, 0);
@@ -881,21 +937,73 @@ fn build_ui(app: &Application) {
     scroller.set_vexpand(true);
     scroller.set_min_content_height(200);
     sidebar.append(&scroller);
-    let sidebar_new = Button::from_icon_name("tab-new-symbolic");
+    let sidebar_new = Button::new();
     sidebar_new.add_css_class("search-door");
     sidebar_new.set_tooltip_text(Some("New Tab"));
+    {
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        let plus = gtk4::Image::from_icon_name("tab-new-symbolic");
+        let new_label = Label::new(Some("New tab"));
+        new_label.add_css_class("search-newtab-label");
+        new_label.set_xalign(0.0);
+        row.append(&plus);
+        row.append(&new_label);
+        sidebar_new.set_child(Some(&row));
+    }
     sidebar.append(&sidebar_new);
+    let bottom_row = GtkBox::new(Orientation::Horizontal, 4);
+    bottom_row.set_margin_start(8);
+    bottom_row.set_margin_end(8);
+    bottom_row.set_margin_top(4);
+    bottom_row.set_margin_bottom(6);
+    let settings_button = Button::from_icon_name("preferences-system-symbolic");
+    settings_button.add_css_class("search-door");
+    settings_button.set_tooltip_text(Some("Settings"));
+    bottom_row.append(&settings_button);
+    sidebar.append(&bottom_row);
     let stack = Stack::new();
     stack.set_hexpand(true);
-    body.append(&sidebar);
-    body.append(&stack);
+    stack.set_vexpand(true);
+    let card_gap = search_core::design::metrics::CARD_GAP as i32;
+    let card = GtkBox::new(Orientation::Vertical, 0);
+    card.add_css_class("search-page-card");
+    card.set_margin_start(card_gap);
+    card.set_margin_end(card_gap);
+    card.set_margin_top(card_gap);
+    card.set_margin_bottom(card_gap);
+    card.set_hexpand(true);
+    card.set_vexpand(true);
+    card.append(&stack);
+    let overlay = gtk4::Overlay::new();
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(&card));
+
+    // The address field, summoned by Ctrl+L like the Mac's field:
+    // a floating pill over the page, hidden the rest of the time.
+    let pill = GtkBox::new(Orientation::Horizontal, 4);
+    pill.add_css_class("search-address-pill");
+    pill.set_halign(gtk4::Align::Center);
+    pill.set_valign(gtk4::Align::Start);
+    pill.set_margin_top(10);
+    let entry = Entry::new();
+    entry.add_css_class("search-entry-plain");
+    entry.set_size_request(search_core::design::metrics::FIELD_WIDTH as i32, -1);
+    entry.set_placeholder_text(Some("Search or enter address"));
+    let bookmark_button = Button::from_icon_name("non-starred-symbolic");
+    bookmark_button.add_css_class("search-door");
+    bookmark_button.set_tooltip_text(Some("Bookmark this page"));
+    pill.append(&entry);
+    pill.append(&bookmark_button);
+    pill.set_visible(false);
+    overlay.add_overlay(&pill);
 
     let find_bar = GtkBox::new(Orientation::Horizontal, 6);
-    find_bar.add_css_class("search-findbar");
-    find_bar.set_margin_start(6);
-    find_bar.set_margin_end(6);
-    find_bar.set_margin_top(4);
-    find_bar.set_margin_bottom(4);
+    find_bar.add_css_class("search-findbar-card");
+    find_bar.set_halign(gtk4::Align::End);
+    find_bar.set_valign(gtk4::Align::Start);
+    find_bar.set_margin_top(10);
+    find_bar.set_margin_end(10);
     let find_caption = Label::new(Some("Find"));
     let find_entry = Entry::new();
     find_entry.add_css_class("search-find-entry");
@@ -914,11 +1022,11 @@ fn build_ui(app: &Application) {
     find_bar.append(&find_next);
     find_bar.append(&find_close);
     find_bar.set_visible(false);
+    overlay.add_overlay(&find_bar);
 
-    let root = GtkBox::new(Orientation::Vertical, 0);
-    root.append(&body);
-    root.append(&find_bar);
-    window.set_child(Some(&root));
+    body.append(&sidebar);
+    body.append(&overlay);
+    window.set_child(Some(&body));
 
     // Address completion from bookmarks and history. Column 0 is the
     // display text the default matcher runs on; column 1 is the URL.
@@ -938,6 +1046,7 @@ fn build_ui(app: &Application) {
         list: list.clone(),
         entry: entry.clone(),
         find_bar,
+        pill,
         find_entry: find_entry.clone(),
         find_label,
         bookmark_button: bookmark_button.clone(),
@@ -998,6 +1107,7 @@ fn build_ui(app: &Application) {
             if let Some(web) = current_web(&state) {
                 web.load_uri(&target);
             }
+            state.pill.set_visible(false);
         });
     }
     {
@@ -1030,9 +1140,7 @@ fn build_ui(app: &Application) {
     }
     {
         let state = state.clone();
-        new_tab_button.connect_clicked(move |_| {
-            add_tab(&state, "about:blank", "", false, true);
-        });
+        settings_button.connect_clicked(move |_| open_settings(&state));
     }
     {
         let state = state.clone();
@@ -1091,6 +1199,19 @@ fn build_ui(app: &Application) {
         });
         find_entry.add_controller(find_keys);
     }
+    {
+        let state = state.clone();
+        let entry_keys = EventControllerKey::new();
+        entry_keys.connect_key_pressed(move |_, key, _, _| {
+            if key == Key::Escape {
+                state.pill.set_visible(false);
+                Propagation::Stop
+            } else {
+                Propagation::Proceed
+            }
+        });
+        entry.add_controller(entry_keys);
+    }
 
     // Keyboard: focus the field, new and private tabs, close tab,
     // bookmark, and find. The full shortcut table from the Mac app
@@ -1110,6 +1231,7 @@ fn build_ui(app: &Application) {
             }
             match key {
                 Key::L => {
+                    state.pill.set_visible(true);
                     entry.grab_focus();
                     entry.select_region(0, -1);
                     Propagation::Stop
@@ -1191,6 +1313,10 @@ fn build_ui(app: &Application) {
     // Screenshot runs open Settings on the front window.
     if std::env::var_os("SEARCH_LINUX_OPEN_SETTINGS").is_some() {
         open_settings(&state);
+    }
+    if std::env::var_os("SEARCH_LINUX_SHOW_ADDRESS").is_some() {
+        state.pill.set_visible(true);
+        state.entry.grab_focus();
     }
 }
 

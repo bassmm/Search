@@ -244,6 +244,8 @@ pub mod metrics {
     /// Padding inside a settings page, and the settings sidebar width.
     pub const SETTINGS_PAD: f32 = 20.0;
     pub const SETTINGS_SIDEBAR: f32 = 176.0;
+    /// Where the traffic lights start; they run from here for 60 points.
+    pub const TRAFFIC_LEAD: f32 = 19.0;
 }
 
 fn palette_css(dark: bool) -> String {
@@ -279,7 +281,26 @@ pub fn stylesheet(dark: bool) -> String {
 }
 
 fn widget_rules() -> &'static str {
-    "window.search-app { background-color: @search-ground; color: @search-ink; }\n\
+    "window.search-app { background-color: @search-frame; color: @search-ink; }\n\
+     box.search-settings-page { background-color: @search-ground; }\n\
+     button.search-traffic { min-width: 12px; min-height: 12px; padding: 0; border-radius: 6px; \
+       border: 1px solid rgba(0,0,0,0.14); box-shadow: none; font-size: 9px; color: transparent; }\n\
+     button.search-traffic:hover { color: rgba(0,0,0,0.55); }\n\
+     button.search-light-close { background-color: #ff5f57; }\n\
+     button.search-light-min { background-color: #febc2e; }\n\
+     button.search-light-max { background-color: #28c840; }\n\
+     box.search-page-card { background-color: @search-ground; border: 1px solid @search-hairline; \
+       border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,0.10); overflow: hidden; }\n\
+     box.search-address-pill { background-color: @search-ground; border: 1px solid @search-hairline; \
+       border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 4px 6px 4px 12px; }\n\
+     entry.search-entry-plain { background: transparent; border: none; box-shadow: none; \
+       outline: none; color: @search-ink; min-height: 28px; font-size: 13px; }\n\
+     entry.search-entry-plain:focus-within { background: transparent; border: none; outline: none; }\n\
+     label.search-tab-mark { background-color: @search-greys-tile; color: @search-greys-muted; \
+       border-radius: 4px; font-size: 10px; font-weight: 600; min-width: 15px; min-height: 15px; }\n\
+     label.search-newtab-label { color: @search-greys-muted; font-size: 13px; }\n\
+     box.search-findbar-card { background-color: @search-ground; border: 1px solid @search-hairline; \
+       border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 6px; }\n\
      headerbar.search-helm { background-color: @search-frame; color: @search-ink; \
        border-bottom: 1px solid @search-hairline; box-shadow: none; min-height: 40px; padding: 6px 10px; }\n\
      headerbar.search-helm > box { border-spacing: 6px; }\n\
@@ -371,6 +392,7 @@ mod tests {
         assert_eq!(metrics::PIN_WIDTH, 30.0);
         assert_eq!(metrics::CARD_RADIUS, 10.0);
         assert_eq!(metrics::CARD_GAP, 8.0);
+        assert_eq!(metrics::TRAFFIC_LEAD, 19.0);
     }
 
     #[test]

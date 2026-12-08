@@ -63,7 +63,11 @@ window on its own Wayland socket.
    `Design.swift`: the palette pairs and metrics live in
    `core/src/design.rs` as tokens, the GTK stylesheet is generated
    from them, and the window follows the system light or dark scheme.
-   No widget may hardcode a colour or a chrome size.
+   No widget may hardcode a colour or a chrome size. As on the Mac,
+   there is no header bar: the traffic lights and navigation doors
+   sit in a titlebar strip over the sidebar, the page is a card
+   inset by the card gap, and the address field is a pill that
+   floats over the page only while `Ctrl+L` is in force.
 2. **Done:** session restore on disk (restored tabs stay dormant until
    first shown), history with address completion, bookmarks with the
    Netscape file parser, downloads through the save dialog, find with
