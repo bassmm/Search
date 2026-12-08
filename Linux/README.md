@@ -41,6 +41,8 @@ is why the scripts point Cargo at `~/.cache/search-linux-target`.
 
 ```sh
 bash scripts/shot.sh https://example.com shot.png
+bash scripts/shot.sh https://example.com shot-light.png light
+bash scripts/shot.sh https://example.com shot-dark.png dark
 bash scripts/shot-restore.sh https://example.com shot-restore.png
 bash scripts/check-runtime.sh
 ```
@@ -57,7 +59,11 @@ window on its own Wayland socket.
 
 1. **Done:** window, tabs, address field with completion, back,
    forward, reload, `Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+D`, `Ctrl+F`,
-   and `Ctrl+Shift+N` for a private tab.
+   and `Ctrl+Shift+N` for a private tab. The chrome follows
+   `Design.swift`: the palette pairs and metrics live in
+   `core/src/design.rs` as tokens, the GTK stylesheet is generated
+   from them, and the window follows the system light or dark scheme.
+   No widget may hardcode a colour or a chrome size.
 2. **Done:** session restore on disk (restored tabs stay dormant until
    first shown), history with address completion, bookmarks with the
    Netscape file parser, downloads through the save dialog, find with

@@ -6,6 +6,6 @@ license.workspace = true
 description = "Search browser for Linux: GTK4 shell over WebKitGTK 6.0."
 
 [dependencies]
-gtk4 = { version = "0.10", features = ["v4_10"] }
+gtk4 = { version = "0.10", features = ["v4_12"] }
 webkit6 = "0.5"
 search-core = { path = "../core" }

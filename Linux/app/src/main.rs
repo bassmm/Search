@@ -62,6 +62,10 @@ struct State {
     find_label: Label,
     bookmark_button: Button,
     completion_model: gtk4::ListStore,
+    // Keeps the design stylesheet provider alive and reloadable when
+    // the system scheme changes.
+    #[allow(dead_code)]
+    css: gtk4::CssProvider,
     tabs: Mutex<Vec<TabState>>,
     history: Mutex<History>,
     bookmarks: Mutex<Bookmarks>,
@@ -388,9 +392,12 @@ fn add_tab(
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
     let label = Label::new(Some(&tab_display(title, url, private)));
+    label.add_css_class("search-tab-title");
     label.set_hexpand(true);
     label.set_xalign(0.0);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let close = Button::from_icon_name("window-close-symbolic");
+    close.add_css_class("search-tab-close");
     row_box.append(&label);
     row_box.append(&close);
     row.set_child(Some(&row_box));
@@ -516,25 +523,67 @@ fn close_tab(state: &Shared, id: &str) {
     save_session(state);
 }
 
+/// A forced scheme from the environment (screenshot runs), if any.
+fn forced_dark() -> Option<bool> {
+    let text = std::env::var("SEARCH_LINUX_COLOR_SCHEME").ok()?;
+    match search_core::design::Look::parse(&text) {
+        Some(search_core::design::Look::Dark) => Some(true),
+        Some(search_core::design::Look::Light) => Some(false),
+        _ => None,
+    }
+}
+
+/// Load the design tokens as the app stylesheet for the resolved
+/// scheme. GTK does not evaluate color definitions inside media
+/// queries, so the provider is reloaded when the system scheme
+/// changes; with no override the window follows the system, as the
+/// Mac app follows the Mac under its "System" look.
+fn make_design_provider() -> (gtk4::CssProvider, bool) {
+    let settings = gtk4::Settings::default();
+    if let (Some(settings), Some(forced)) = (&settings, forced_dark()) {
+        settings.set_gtk_application_prefer_dark_theme(forced);
+    }
+    let dark = forced_dark()
+        .or_else(|| settings.as_ref().map(|s| s.is_gtk_application_prefer_dark_theme()))
+        .unwrap_or(false);
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_string(&search_core::design::stylesheet(dark));
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::StyleContext::add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    (provider, dark)
+}
+
 fn build_ui(app: &Application) {
+    let (css_provider, initial_dark) = make_design_provider();
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Search")
         .default_width(1180)
         .default_height(780)
         .build();
+    window.add_css_class("search-app");
 
     let header = HeaderBar::new();
+    header.add_css_class("search-helm");
     let back = Button::from_icon_name("go-previous-symbolic");
     let forward = Button::from_icon_name("go-next-symbolic");
     let reload = Button::from_icon_name("view-refresh-symbolic");
     let entry = Entry::new();
+    entry.add_css_class("search-entry");
     entry.set_hexpand(true);
     entry.set_placeholder_text(Some("Search or enter address"));
     let bookmark_button = Button::from_icon_name("non-starred-symbolic");
     bookmark_button.set_tooltip_text(Some("Bookmark this page"));
     let new_tab_button = Button::from_icon_name("tab-new-symbolic");
     new_tab_button.set_tooltip_text(Some("New Tab"));
+    for door in [&back, &forward, &reload, &bookmark_button, &new_tab_button] {
+        door.add_css_class("search-door");
+    }
     header.pack_start(&back);
     header.pack_start(&forward);
     header.pack_start(&reload);
@@ -545,14 +594,21 @@ fn build_ui(app: &Application) {
 
     let body = GtkBox::new(Orientation::Horizontal, 0);
     let sidebar = GtkBox::new(Orientation::Vertical, 0);
+    sidebar.add_css_class("search-sidebar");
+    sidebar.set_size_request(search_core::design::metrics::SIDE as i32, -1);
     let list = ListBox::new();
+    list.add_css_class("search-tabs");
     list.set_selection_mode(gtk4::SelectionMode::Single);
     let scroller = ScrolledWindow::new();
+    scroller.add_css_class("search-sidebar-scroll");
+    scroller.add_css_class("search-tabs-scroll");
     scroller.set_child(Some(&list));
-    scroller.set_min_content_width(180);
+    scroller.set_min_content_width(search_core::design::metrics::SIDE_MIN as i32);
+    scroller.set_vexpand(true);
     scroller.set_min_content_height(200);
     sidebar.append(&scroller);
     let sidebar_new = Button::from_icon_name("tab-new-symbolic");
+    sidebar_new.add_css_class("search-door");
     sidebar_new.set_tooltip_text(Some("New Tab"));
     sidebar.append(&sidebar_new);
     let stack = Stack::new();
@@ -561,17 +617,22 @@ fn build_ui(app: &Application) {
     body.append(&stack);
 
     let find_bar = GtkBox::new(Orientation::Horizontal, 6);
+    find_bar.add_css_class("search-findbar");
     find_bar.set_margin_start(6);
     find_bar.set_margin_end(6);
     find_bar.set_margin_top(4);
     find_bar.set_margin_bottom(4);
     let find_caption = Label::new(Some("Find"));
     let find_entry = Entry::new();
+    find_entry.add_css_class("search-find-entry");
     find_entry.set_hexpand(true);
     let find_label = Label::new(None);
     let find_prev = Button::with_label("Previous");
     let find_next = Button::with_label("Next");
     let find_close = Button::from_icon_name("window-close-symbolic");
+    for door in [&find_prev, &find_next, &find_close] {
+        door.add_css_class("search-door");
+    }
     find_bar.append(&find_caption);
     find_bar.append(&find_entry);
     find_bar.append(&find_label);
@@ -607,6 +668,7 @@ fn build_ui(app: &Application) {
         find_label,
         bookmark_button: bookmark_button.clone(),
         completion_model,
+        css: css_provider.clone(),
         tabs: Mutex::new(Vec::new()),
         history: Mutex::new(History::load(&search_core::paths::history_file())),
         bookmarks: Mutex::new(Bookmarks::load(&search_core::paths::bookmarks_file())),
@@ -804,6 +866,26 @@ fn build_ui(app: &Application) {
             save_session(&state);
             Propagation::Proceed
         });
+    }
+
+    // Follow the system scheme live, unless this run forced one.
+    if let Some(settings) = gtk4::Settings::default() {
+        let provider = css_provider.clone();
+        let current = Arc::new(Mutex::new(initial_dark));
+        settings.connect_notify_local(
+            Some("gtk-application-prefer-dark-theme"),
+            move |settings, _| {
+                if forced_dark().is_some() {
+                    return;
+                }
+                let dark = settings.is_gtk_application_prefer_dark_theme();
+                let mut cur = current.lock().unwrap();
+                if *cur != dark {
+                    *cur = dark;
+                    provider.load_from_string(&search_core::design::stylesheet(dark));
+                }
+            },
+        );
     }
 
     refresh_completion(&state);

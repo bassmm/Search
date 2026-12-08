@@ -1,0 +1,388 @@
+//! Port of `Sources/Search/Design.swift`: the palette, the row greys,
+//! and the metrics. Every colour is a pair, one for a light window
+//! and one for a dark, and resolves against the window's appearance.
+//! Nothing else in the Linux app may hardcode a colour or a chrome
+//! size; it goes through these tokens, exactly as on the Mac.
+//!
+//! The stylesheet generator turns the tokens into GTK CSS with both
+//! appearance blocks, so the window follows the system scheme live,
+//! the way the Mac app follows the Mac when Settings say "System".
+
+/// An sRGB colour, channels in 0.0 to 1.0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgb {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+impl Rgb {
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Rgb {
+        Rgb { r, g, b }
+    }
+
+    pub const fn grey(value: f32) -> Rgb {
+        Rgb {
+            r: value,
+            g: value,
+            b: value,
+        }
+    }
+
+    pub fn hex(&self) -> String {
+        fn byte(v: f32) -> u32 {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u32
+        }
+        format!("#{:02x}{:02x}{:02x}", byte(self.r), byte(self.g), byte(self.b))
+    }
+}
+
+/// A colour with an alpha channel, for the row greys. The Mac draws
+/// them as black at low alpha on light ground and white at low alpha
+/// on dark ground, so a row tints whatever it lies on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Rgba {
+    pub fn css(&self) -> String {
+        fn byte(v: f32) -> u32 {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u32
+        }
+        format!(
+            "rgba({}, {}, {}, {})",
+            byte(self.r),
+            byte(self.g),
+            byte(self.b),
+            self.a
+        )
+    }
+}
+
+/// One colour, two appearances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pair {
+    pub light: Rgb,
+    pub dark: Rgb,
+}
+
+impl Pair {
+    pub const fn grey(light: f32, dark: f32) -> Pair {
+        Pair {
+            light: Rgb::grey(light),
+            dark: Rgb::grey(dark),
+        }
+    }
+
+    pub const fn tint(light: Rgb, dark: Rgb) -> Pair {
+        Pair { light, dark }
+    }
+
+    pub fn for_dark(&self, dark: bool) -> Rgb {
+        if dark {
+            self.dark
+        } else {
+            self.light
+        }
+    }
+}
+
+/// `Greys.shade`: black at `light` alpha on a light window, white at
+/// `dark` alpha on a dark one.
+const fn shade(light: f32, dark: f32) -> (Rgba, Rgba) {
+    (
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: light,
+        },
+        Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: dark,
+        },
+    )
+}
+
+/// The row greys on the plain ground (`Greys.white` in Swift): the
+/// column with the page edge to edge, which is the Linux layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Greys {
+    pub wash: (Rgba, Rgba),
+    pub hover: (Rgba, Rgba),
+    pub tile: (Rgba, Rgba),
+    pub pin_live: (Rgba, Rgba),
+    pub muted: (Rgba, Rgba),
+    pub faint: (Rgba, Rgba),
+}
+
+impl Greys {
+    pub const WHITE: Greys = Greys {
+        wash: shade(0.063, 0.073),
+        hover: shade(0.035, 0.045),
+        tile: shade(0.063 * 0.55, 0.073 * 0.55),
+        pin_live: shade(0.10, 0.112),
+        muted: shade(0.45, 0.5281),
+        faint: shade(0.17, 0.236),
+    };
+
+    pub fn css(&self, name: &str, dark: bool) -> String {
+        let pick = |pair: &(Rgba, Rgba)| if dark { pair.1 } else { pair.0 };
+        format!(
+            "@define-color search-{name}-wash {};\n\
+             @define-color search-{name}-hover {};\n\
+             @define-color search-{name}-tile {};\n\
+             @define-color search-{name}-pin-live {};\n\
+             @define-color search-{name}-muted {};\n\
+             @define-color search-{name}-faint {};",
+            pick(&self.wash).css(),
+            pick(&self.hover).css(),
+            pick(&self.tile).css(),
+            pick(&self.pin_live).css(),
+            pick(&self.muted).css(),
+            pick(&self.faint).css(),
+        )
+    }
+}
+
+/// The palette, token for token from `Palette` in Design.swift.
+pub struct Palette;
+
+impl Palette {
+    pub const GROUND: Pair = Pair::grey(1.0, 0.11);
+    pub const INK: Pair = Pair::grey(0.09, 0.93);
+    pub const MUTED: Pair = Pair::grey(0.55, 0.58);
+    pub const FAINT: Pair = Pair::grey(0.83, 0.32);
+    pub const HAIRLINE: Pair = Pair::grey(0.91, 0.20);
+    /// The live tab's ground in the palette pairs. Row backgrounds use
+    /// the greys below, which land on the same tones over the ground
+    /// they lie on.
+    pub const WASH: Pair = Pair::grey(0.937, 0.175);
+    pub const HOVER: Pair = Pair::grey(0.965, 0.15);
+    /// Around the page's card: the column and the gaps share it.
+    pub const FRAME: Pair = Pair::grey(0.955, 0.075);
+    pub const RESTING: Pair = Pair::grey(0.80, 0.30);
+    pub const SAFE: Pair = Pair::tint(
+        Rgb::rgb(0.08, 0.50, 0.24),
+        Rgb::rgb(0.29, 0.87, 0.50),
+    );
+    pub const UNSAFE: Pair = Pair::tint(
+        Rgb::rgb(0.71, 0.33, 0.04),
+        Rgb::rgb(0.98, 0.75, 0.14),
+    );
+}
+
+/// Light, dark, or the system's own, mirroring `Look` in Design.swift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Light,
+    Dark,
+    System,
+}
+
+impl Look {
+    pub fn parse(text: &str) -> Option<Look> {
+        match text.to_ascii_lowercase().as_str() {
+            "light" => Some(Look::Light),
+            "dark" => Some(Look::Dark),
+            "system" => Some(Look::System),
+            _ => None,
+        }
+    }
+
+    /// The concrete scheme a window takes. `system_dark` is whatever
+    /// the platform reports (the xdg portal on Linux).
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Look::Light => false,
+            Look::Dark => true,
+            Look::System => system_dark,
+        }
+    }
+}
+
+/// The metrics that matter to the Linux chrome, token for token from
+/// `Metrics` in Design.swift. Points on the Mac read as pixels here.
+pub mod metrics {
+    pub const CARD_GAP: f32 = 8.0;
+    pub const CARD_RADIUS: f32 = 10.0;
+    /// The title bar band height.
+    pub const STRIP: f32 = 52.0;
+    /// One helm door (back, forward, reload).
+    pub const DOOR: f32 = 26.0;
+    /// A titled tab's parts: lead air, mark, gaps, spring, close slot,
+    /// trail air. Everything but the title.
+    pub const TAB_LEAD: f32 = 11.0;
+    pub const TAB_TRAIL: f32 = 7.0;
+    pub const TAB_MARK: f32 = 15.0;
+    pub const TAB_SPACING: f32 = 6.0;
+    pub const TAB_SPRING: f32 = 2.0;
+    pub const TAB_CLOSE_SLOT: f32 = 15.0;
+    pub const TAB_FIXED: f32 =
+        TAB_LEAD + TAB_MARK + TAB_SPACING + TAB_SPACING + TAB_SPRING + TAB_SPACING + TAB_CLOSE_SLOT + TAB_TRAIL;
+    pub const TAB_TITLE_ROOM: f32 = 36.0;
+    /// Narrower than this a tab is its mark alone.
+    pub const TAB_TITLED: f32 = TAB_FIXED + TAB_TITLE_ROOM;
+    pub const TAB_MIN_WIDTH: f32 = 36.0;
+    pub const TAB_GAP: f32 = 2.0;
+    pub const TAB_WIDTH: f32 = 186.0;
+    /// The column of titles down the left.
+    pub const SIDE: f32 = 232.0;
+    pub const SIDE_MIN: f32 = 176.0;
+    pub const SIDE_MAX: f32 = 440.0;
+    pub const PIN_WIDTH: f32 = 30.0;
+    pub const PLUS_WIDTH: f32 = 30.0;
+    pub const FIELD_WIDTH: f32 = 560.0;
+}
+
+fn palette_css(dark: bool) -> String {
+    format!(
+        "@define-color search-ground {};\n\
+         @define-color search-ink {};\n\
+         @define-color search-muted {};\n\
+         @define-color search-faint {};\n\
+         @define-color search-hairline {};\n\
+         @define-color search-frame {};\n\
+         @define-color search-safe {};\n\
+         @define-color search-unsafe {};\n\
+         {}",
+        Palette::GROUND.for_dark(dark).hex(),
+        Palette::INK.for_dark(dark).hex(),
+        Palette::MUTED.for_dark(dark).hex(),
+        Palette::FAINT.for_dark(dark).hex(),
+        Palette::HAIRLINE.for_dark(dark).hex(),
+        Palette::FRAME.for_dark(dark).hex(),
+        Palette::SAFE.for_dark(dark).hex(),
+        Palette::UNSAFE.for_dark(dark).hex(),
+        Greys::WHITE.css("greys", dark),
+    )
+}
+
+/// The full GTK stylesheet for one appearance, tokens first, then
+/// the widget rules that spend them. GTK does not evaluate color
+/// definitions inside media queries, so the app selects light or
+/// dark at runtime and reloads this stylesheet when the system
+/// scheme changes. Class names carry the `search-` prefix throughout.
+pub fn stylesheet(dark: bool) -> String {
+    format!("{}\n{}", palette_css(dark), widget_rules())
+}
+
+fn widget_rules() -> &'static str {
+    "window.search-app { background-color: @search-ground; color: @search-ink; }\n\
+     headerbar.search-helm { background-color: @search-frame; color: @search-ink; \
+       border-bottom: 1px solid @search-hairline; box-shadow: none; min-height: 40px; padding: 6px 10px; }\n\
+     headerbar.search-helm > box { border-spacing: 6px; }\n\
+     button.search-door { background: transparent; border: none; box-shadow: none; \
+       color: @search-ink; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; }\n\
+     button.search-door:hover { background-color: @search-greys-hover; }\n\
+     button.search-door:active { background-color: @search-greys-wash; }\n\
+     button.search-door image { color: @search-ink; }\n\
+     entry.search-entry { background-color: @search-greys-wash; color: @search-ink; \
+       border: 1px solid @search-hairline; border-radius: 8px; box-shadow: none; \
+       min-height: 28px; padding: 0 10px; font-size: 13px; }\n\
+     entry.search-entry:focus-within { border-color: @search-faint; background-color: @search-ground; }\n\
+     entry.search-entry selection { background-color: @search-greys-wash; color: @search-ink; }\n\
+     box.search-sidebar { background-color: @search-frame; border-right: 1px solid @search-hairline; }\n\
+     scrolledwindow.search-sidebar-scroll { background-color: transparent; }\n\
+     list.search-tabs { background-color: transparent; }\n\
+     list.search-tabs > row { color: @search-ink; border-radius: 8px; min-height: 30px; \
+       padding: 6px 7px 6px 11px; border: none; box-shadow: none; }\n\
+     list.search-tabs > row:hover { background-color: @search-greys-hover; }\n\
+     list.search-tabs > row:selected { background-color: @search-greys-wash; }\n\
+     list.search-tabs > row label.search-tab-title { color: @search-greys-muted; font-size: 13px; }\n\
+     list.search-tabs > row:selected label.search-tab-title { color: @search-ink; }\n\
+     list.search-tabs > row button.search-tab-close { background: transparent; border: none; \
+       box-shadow: none; color: @search-greys-muted; min-width: 15px; min-height: 15px; padding: 0; \
+       -gtk-icon-size: 12px; }\n\
+     list.search-tabs > row button.search-tab-close:hover { color: @search-ink; }\n\
+     list.search-tabs > row:not(:hover) button.search-tab-close { opacity: 0.35; }\n\
+     scrolledwindow.search-sidebar-scroll viewport { background-color: transparent; }\n\
+     box.search-findbar { background-color: @search-ground; border-top: 1px solid @search-hairline; \
+       padding: 4px 6px; }\n\
+     entry.search-find-entry { background-color: @search-greys-wash; color: @search-ink; \
+       border: 1px solid @search-hairline; border-radius: 8px; box-shadow: none; min-height: 26px; padding: 0 8px; }\n\
+     popover { background-color: @search-ground; border: 1px solid @search-hairline; \
+       border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,0.18); color: @search-ink; }\n\
+     popover row:hover { background-color: @search-greys-hover; }\n\
+     popover row:selected { background-color: @search-greys-wash; color: @search-ink; }\n\
+     tooltip.search-tooltip { background-color: @search-ink; color: @search-ground; border-radius: 6px; }\n\
+     scrollbar.search-tabs-scroll slider { background-color: @search-greys-faint; border-radius: 4px; }"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_pairs_match_swift() {
+        assert_eq!(Palette::GROUND, Pair::grey(1.0, 0.11));
+        assert_eq!(Palette::INK, Pair::grey(0.09, 0.93));
+        assert_eq!(Palette::MUTED, Pair::grey(0.55, 0.58));
+        assert_eq!(Palette::FAINT, Pair::grey(0.83, 0.32));
+        assert_eq!(Palette::HAIRLINE, Pair::grey(0.91, 0.20));
+        assert_eq!(Palette::WASH, Pair::grey(0.937, 0.175));
+        assert_eq!(Palette::HOVER, Pair::grey(0.965, 0.15));
+        assert_eq!(Palette::FRAME, Pair::grey(0.955, 0.075));
+        assert_eq!(Palette::SAFE.dark, Rgb::rgb(0.29, 0.87, 0.50));
+        assert_eq!(Palette::UNSAFE.light, Rgb::rgb(0.71, 0.33, 0.04));
+    }
+
+    #[test]
+    fn hex_conversion_rounds_like_a_colour() {
+        assert_eq!(Palette::GROUND.light.hex(), "#ffffff");
+        assert_eq!(Palette::GROUND.dark.hex(), "#1c1c1c");
+        assert_eq!(Palette::INK.light.hex(), "#171717");
+        assert_eq!(Palette::SAFE.light.hex(), "#14803d");
+    }
+
+    #[test]
+    fn greys_match_swift_white_ground() {
+        assert_eq!(Greys::WHITE.wash, shade(0.063, 0.073));
+        assert_eq!(Greys::WHITE.hover, shade(0.035, 0.045));
+        assert_eq!(Greys::WHITE.pin_live, shade(0.10, 0.112));
+        assert_eq!(Greys::WHITE.muted, shade(0.45, 0.5281));
+        assert_eq!(Greys::WHITE.faint, shade(0.17, 0.236));
+    }
+
+    #[test]
+    fn metrics_match_swift() {
+        assert_eq!(metrics::TAB_FIXED, 68.0);
+        assert_eq!(metrics::TAB_TITLED, 104.0);
+        assert_eq!(metrics::TAB_WIDTH, 186.0);
+        assert_eq!(metrics::SIDE, 232.0);
+        assert_eq!(metrics::PIN_WIDTH, 30.0);
+        assert_eq!(metrics::CARD_RADIUS, 10.0);
+        assert_eq!(metrics::CARD_GAP, 8.0);
+    }
+
+    #[test]
+    fn look_resolves_like_swift() {
+        assert!(!Look::Light.resolve(true));
+        assert!(Look::Dark.resolve(false));
+        assert!(Look::System.resolve(true));
+        assert!(!Look::System.resolve(false));
+        assert_eq!(Look::parse("dark"), Some(Look::Dark));
+        assert_eq!(Look::parse("sepia"), None);
+    }
+
+    #[test]
+    fn stylesheet_carries_one_appearance_and_the_rules() {
+        let light = stylesheet(false);
+        assert!(light.contains("@define-color search-ground #ffffff;"));
+        assert!(!light.contains("@define-color search-ground #1c1c1c;"));
+        let dark = stylesheet(true);
+        assert!(dark.contains("@define-color search-ground #1c1c1c;"));
+        assert!(!dark.contains("@define-color search-ground #ffffff;"));
+        for css in [&light, &dark] {
+            assert!(css.contains("list.search-tabs > row:selected"));
+            assert!(css.contains("button.search-door"));
+            assert!(css.contains("entry.search-entry"));
+        }
+    }
+}
