@@ -309,6 +309,11 @@ fn widget_rules() -> &'static str {
      button.search-door:hover { background-color: @search-greys-hover; }\n\
      button.search-door:active { background-color: @search-greys-wash; }\n\
      button.search-door image { color: @search-ink; }\n\
+    button.search-space { background: transparent; border: none; box-shadow: none; \
+      color: @search-greys-muted; min-width: 26px; min-height: 26px; padding: 0; \
+      border-radius: 8px; font-size: 11px; font-weight: 600; }\n\
+    button.search-space:hover { background-color: @search-greys-hover; color: @search-ink; }\n\
+    button.search-space-current { background-color: @search-greys-wash; color: @search-ink; }\n\
      entry.search-entry { background-color: @search-greys-wash; color: @search-ink; \
        border: 1px solid @search-hairline; border-radius: 8px; box-shadow: none; \
        min-height: 28px; padding: 0 10px; font-size: 13px; }\n\
@@ -433,6 +438,7 @@ mod tests {
         for css in [&light, &dark] {
             assert!(css.contains("list.search-tabs > row:selected"));
             assert!(css.contains("button.search-door"));
+        assert!(css.contains("button.search-space"));
             assert!(css.contains("entry.search-entry"));
         }
     }

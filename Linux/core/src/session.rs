@@ -10,6 +10,27 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// The first space: the session and store there were before
+/// spaces, as on the Mac. Entries from before spaces carry no
+/// space and belong to it.
+pub const FIRST_SPACE_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+/// One space: a named set of tabs with site data of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceDef {
+    pub id: String,
+    pub name: String,
+}
+
+impl SpaceDef {
+    pub fn personal() -> SpaceDef {
+        SpaceDef {
+            id: FIRST_SPACE_ID.to_string(),
+            name: "Personal".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub url: String,
@@ -26,6 +47,10 @@ pub struct Entry {
     /// when it is not.
     #[serde(default)]
     pub split_url: String,
+    /// Which space this tab belongs to. Empty (from before
+    /// spaces) reads as the first space.
+    #[serde(default)]
+    pub space: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +62,14 @@ pub struct Shape {
     /// survives a restart, as it does on the Mac.
     #[serde(default)]
     pub recently_closed: Vec<Entry>,
+    /// The spaces, in order. Empty (from before spaces) reads
+    /// as the one Personal space.
+    #[serde(default)]
+    pub spaces: Vec<SpaceDef>,
+    /// The space on screen when the session was saved. Empty
+    /// reads as the first space.
+    #[serde(default)]
+    pub active_space: String,
 }
 
 impl Default for Shape {
@@ -45,7 +78,19 @@ impl Default for Shape {
             tabs: Vec::new(),
             active: 0,
             recently_closed: Vec::new(),
+            spaces: Vec::new(),
+            active_space: String::new(),
         }
+    }
+}
+
+/// The space an entry belongs to: its own, or the first space
+/// when it carries none (from before spaces).
+pub fn space_of(entry: &Entry) -> String {
+    if entry.space.is_empty() {
+        FIRST_SPACE_ID.to_string()
+    } else {
+        entry.space.clone()
     }
 }
 
@@ -59,6 +104,29 @@ impl Shape {
     pub fn ordered(&self) -> Vec<Entry> {
         let mut out: Vec<Entry> = self.tabs.iter().filter(|tab| tab.pinned).cloned().collect();
         out.extend(self.tabs.iter().filter(|tab| !tab.pinned).cloned());
+        out
+    }
+
+    /// The spaces as they should be read: the saved list, or the
+    /// one Personal space from before spaces existed.
+    pub fn spaces_or_default(&self) -> Vec<SpaceDef> {
+        if self.spaces.is_empty() {
+            vec![SpaceDef::personal()]
+        } else {
+            self.spaces.clone()
+        }
+    }
+
+    /// One space's entries, pins first in their own order, the
+    /// way that space's row draws them.
+    pub fn ordered_in(&self, space_id: &str) -> Vec<Entry> {
+        let in_space: Vec<&Entry> = self
+            .tabs
+            .iter()
+            .filter(|tab| space_of(tab) == space_id)
+            .collect();
+        let mut out: Vec<Entry> = in_space.iter().filter(|tab| tab.pinned).map(|tab| (*tab).clone()).collect();
+        out.extend(in_space.iter().filter(|tab| !tab.pinned).map(|tab| (*tab).clone()));
         out
     }
 }
@@ -132,6 +200,7 @@ mod tests {
                     title: "Example".into(),
                     name: "Start page".into(),
                     split_url: "https://www.rust-lang.org/".into(),
+                    space: String::new(),
                     pinned: false,
                 },
                 Entry {
@@ -140,6 +209,7 @@ mod tests {
                     pinned: true,
                     name: String::new(),
                     split_url: String::new(),
+                    space: String::new(),
                 },
             ],
             active: 1,
@@ -149,7 +219,16 @@ mod tests {
                 pinned: false,
                 name: String::new(),
                 split_url: String::new(),
+                space: String::new(),
             }],
+            spaces: vec![
+                SpaceDef::personal(),
+                SpaceDef {
+                    id: "work".into(),
+                    name: "Work".into(),
+                },
+            ],
+            active_space: "work".into(),
         };
         write(&path, &shape);
         assert_eq!(read(&path), shape);
@@ -177,6 +256,7 @@ mod tests {
                 pinned: false,
                 name: String::new(),
                 split_url: String::new(),
+                space: String::new(),
             });
         }
         assert_eq!(shape.recently_closed.len(), RECENTLY_CLOSED_CAP);
@@ -192,6 +272,7 @@ mod tests {
             pinned,
             name: String::new(),
             split_url: String::new(),
+            space: String::new(),
         };
         let shape = Shape {
             tabs: vec![
@@ -202,6 +283,8 @@ mod tests {
             ],
             active: 0,
             recently_closed: Vec::new(),
+            spaces: Vec::new(),
+            active_space: String::new(),
         };
         let ordered = shape.ordered();
         let hosts: Vec<&str> = ordered
@@ -220,11 +303,52 @@ mod tests {
                 pinned: false,
                 name: String::new(),
                 split_url: String::new(),
+                space: String::new(),
             }],
             active: 9,
             recently_closed: Vec::new(),
+            spaces: Vec::new(),
+            active_space: String::new(),
         };
         assert_eq!(shape.restored_active(), Some(0));
         assert_eq!(Shape::default().restored_active(), None);
+    }
+
+    #[test]
+    fn spaces_default_to_personal_and_filter_by_space() {
+        let mut shape = Shape::default();
+        assert_eq!(shape.spaces_or_default(), vec![SpaceDef::personal()]);
+        // Entries from before spaces belong to Personal.
+        shape.tabs = vec![
+            Entry {
+                url: "https://a.example/".into(),
+                title: String::new(),
+                pinned: false,
+                name: String::new(),
+                split_url: String::new(),
+                space: String::new(),
+            },
+            Entry {
+                url: "https://b.example/".into(),
+                title: String::new(),
+                pinned: false,
+                name: String::new(),
+                split_url: String::new(),
+                space: "work".into(),
+            },
+            Entry {
+                url: "https://c.example/".into(),
+                title: String::new(),
+                pinned: true,
+                name: String::new(),
+                split_url: String::new(),
+                space: "work".into(),
+            },
+        ];
+        let work = shape.ordered_in("work");
+        let hosts: Vec<&str> = work.iter().map(|tab| tab.url.as_str()).collect();
+        assert_eq!(hosts, vec!["https://c.example/", "https://b.example/"]);
+        assert_eq!(shape.ordered_in(FIRST_SPACE_ID).len(), 1);
+        assert_eq!(space_of(&shape.tabs[0]), FIRST_SPACE_ID);
     }
 }

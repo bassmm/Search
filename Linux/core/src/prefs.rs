@@ -80,6 +80,12 @@ pub struct Prefs {
     /// "sooner" — the Mac's SleepPace raw values.
     #[serde(default = "default_pace")]
     pub sleep_pace: String,
+    /// Spaces: separate sets of tabs, each with sign-ins of its
+    /// own. Off unless turned on (Settings › General), as on
+    /// the Mac; until then there is the one Personal space and
+    /// nothing about it shows.
+    #[serde(default)]
+    pub spaces_on: bool,
 }
 
 fn default_pace() -> String {
@@ -111,6 +117,7 @@ impl Default for Prefs {
             awake_sites: Vec::new(),
             sleeps_tabs: true,
             sleep_pace: default_pace(),
+            spaces_on: false,
         }
     }
 }
@@ -318,6 +325,7 @@ mod tests {
             awake_sites: vec!["example.com".into()],
             sleeps_tabs: false,
             sleep_pace: "sooner".into(),
+            spaces_on: true,
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);
