@@ -179,10 +179,12 @@ impl Palette {
 }
 
 /// Light, dark, or the system's own, mirroring `Look` in Design.swift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Look {
     Light,
     Dark,
+    #[default]
     System,
 }
 
@@ -239,6 +241,9 @@ pub mod metrics {
     pub const PIN_WIDTH: f32 = 30.0;
     pub const PLUS_WIDTH: f32 = 30.0;
     pub const FIELD_WIDTH: f32 = 560.0;
+    /// Padding inside a settings page, and the settings sidebar width.
+    pub const SETTINGS_PAD: f32 = 20.0;
+    pub const SETTINGS_SIDEBAR: f32 = 176.0;
 }
 
 fn palette_css(dark: bool) -> String {
@@ -312,7 +317,14 @@ fn widget_rules() -> &'static str {
      popover row:hover { background-color: @search-greys-hover; }\n\
      popover row:selected { background-color: @search-greys-wash; color: @search-ink; }\n\
      tooltip.search-tooltip { background-color: @search-ink; color: @search-ground; border-radius: 6px; }\n\
-     scrollbar.search-tabs-scroll slider { background-color: @search-greys-faint; border-radius: 4px; }"
+     scrollbar.search-tabs-scroll slider { background-color: @search-greys-faint; border-radius: 4px; }\n\
+     label.search-settings-title { color: @search-ink; font-size: 15px; font-weight: 600; }\n\
+     label.search-settings-caption { color: @search-greys-muted; font-size: 12px; }\n\
+     box.search-settings-card { background-color: @search-greys-tile; border-radius: 10px; padding: 12px; }\n\
+     button.search-segment { background-color: transparent; border: 1px solid @search-hairline; \
+       box-shadow: none; color: @search-ink; padding: 4px 12px; }\n\
+     button.search-segment:hover { background-color: @search-greys-hover; }\n\
+     button.search-segment:checked { background-color: @search-greys-wash; }"
 }
 
 #[cfg(test)]

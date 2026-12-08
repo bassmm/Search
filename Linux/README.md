@@ -70,9 +70,14 @@ window on its own Wayland socket.
    a match count, private tabs on ephemeral network sessions, and the
    starter content blocker. WebKitGTK compiles the same content-rule
    JSON as WebKit through its filter store.
-3. **Next:** settings, passwords through the freedesktop Secret
-   Service, and import from other browsers.
-4. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
+3. **Done:** settings window on `Ctrl+,`: appearance (light, dark,
+   system), search engine with a custom template, and the blocker
+   toggle. Preferences live in `prefs.json` beside the session. The
+   default engine is Google, as on the Mac.
+4. **Next:** passwords through the freedesktop Secret Service, the
+   import UI, the bookmarks bar and panels, reader mode, and
+   hide-element.
+5. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
 

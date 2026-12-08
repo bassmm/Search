@@ -6,12 +6,25 @@
 //! search. The full Swift rules (suggestions, trimming, per-site search
 //! engines from Settings) come with the settings port.
 
-const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
+const SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q=%s";
 
 pub fn normalize(input: &str) -> String {
+    normalize_with_engine(input, SEARCH_TEMPLATE)
+}
+
+/// Normalize with the chosen search engine's template. The template
+/// carries `%s` where the words go, as in `Engine.swift`.
+pub fn normalize_with_engine(input: &str, template: &str) -> String {
+    let search = |text: &str| -> String {
+        if template.contains("%s") {
+            template.replace("%s", &percent_encode_query(text))
+        } else {
+            SEARCH_TEMPLATE.replace("%s", &percent_encode_query(text))
+        }
+    };
     let text = input.trim();
     if text.is_empty() {
-        return SEARCH_URL.to_string();
+        return search("");
     }
     if let Some(rest) = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")) {
         if !rest.is_empty() && !rest.starts_with(' ') {
@@ -32,7 +45,7 @@ pub fn normalize(input: &str) -> String {
         let scheme = if local { "http://" } else { "https://" };
         return format!("{scheme}{text}");
     }
-    format!("{SEARCH_URL}{}", percent_encode_query(text))
+    search(text)
 }
 
 fn percent_encode_query(text: &str) -> String {
@@ -78,5 +91,17 @@ mod tests {
             "https://duckduckgo.com/?q=swift+webkit+linux"
         );
         assert_eq!(normalize("a & b"), "https://duckduckgo.com/?q=a+%26+b");
+    }
+
+    #[test]
+    fn words_use_the_given_engine() {
+        assert_eq!(
+            normalize_with_engine("swift linux", "https://www.google.com/search?q=%s"),
+            "https://www.google.com/search?q=swift+linux"
+        );
+        assert_eq!(
+            normalize_with_engine("example.com", "https://www.google.com/search?q=%s"),
+            "https://example.com"
+        );
     }
 }

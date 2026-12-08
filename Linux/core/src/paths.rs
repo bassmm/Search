@@ -36,6 +36,10 @@ pub fn bookmarks_file() -> PathBuf {
     data_dir().join("bookmarks.json")
 }
 
+pub fn prefs_file() -> PathBuf {
+    data_dir().join("prefs.json")
+}
+
 pub fn filters_dir() -> PathBuf {
     data_dir().join("content-filters")
 }

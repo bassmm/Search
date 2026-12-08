@@ -23,7 +23,9 @@ use gtk4::{
     HeaderBar, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow, Stack,
 };
 use search_core::bookmarks::Bookmarks;
+use search_core::design::Look;
 use search_core::history::History;
+use search_core::prefs::Prefs;
 use webkit6::prelude::*;
 use webkit6::{FindOptions, NetworkSession, UserContentFilter, WebView};
 
@@ -71,6 +73,9 @@ struct State {
     bookmarks: Mutex<Bookmarks>,
     filter: Mutex<Option<UserContentFilter>>,
     download_sessions: Mutex<Vec<NetworkSession>>,
+    prefs: Mutex<Prefs>,
+    prefs_path: PathBuf,
+    settings_window: Mutex<Option<gtk4::Window>>,
     session_path: PathBuf,
     history_path: PathBuf,
     bookmarks_path: PathBuf,
@@ -212,6 +217,9 @@ fn toggle_bookmark(state: &Shared) {
 }
 
 fn compile_filter(state: &Shared) {
+    if !state.prefs.lock().unwrap().blocker_enabled {
+        return;
+    }
     let dir = search_core::paths::filters_dir();
     let _ = std::fs::create_dir_all(&dir);
     let store = webkit6::UserContentFilterStore::new(&dir.to_string_lossy());
@@ -538,14 +546,16 @@ fn forced_dark() -> Option<bool> {
 /// queries, so the provider is reloaded when the system scheme
 /// changes; with no override the window follows the system, as the
 /// Mac app follows the Mac under its "System" look.
-fn make_design_provider() -> (gtk4::CssProvider, bool) {
+fn make_design_provider(pref_look: Look) -> (gtk4::CssProvider, bool) {
     let settings = gtk4::Settings::default();
     if let (Some(settings), Some(forced)) = (&settings, forced_dark()) {
         settings.set_gtk_application_prefer_dark_theme(forced);
     }
-    let dark = forced_dark()
-        .or_else(|| settings.as_ref().map(|s| s.is_gtk_application_prefer_dark_theme()))
+    let system_dark = settings
+        .as_ref()
+        .map(|s| s.is_gtk_application_prefer_dark_theme())
         .unwrap_or(false);
+    let dark = forced_dark().unwrap_or_else(|| pref_look.resolve(system_dark));
     let provider = gtk4::CssProvider::new();
     provider.load_from_string(&search_core::design::stylesheet(dark));
     if let Some(display) = gtk4::gdk::Display::default() {
@@ -558,8 +568,272 @@ fn make_design_provider() -> (gtk4::CssProvider, bool) {
     (provider, dark)
 }
 
+fn apply_look(state: &Shared, look: Look) {
+    {
+        let mut prefs = state.prefs.lock().unwrap();
+        prefs.look = look;
+        prefs.save(&state.prefs_path);
+    }
+    if forced_dark().is_some() {
+        return;
+    }
+    let system_dark = gtk4::Settings::default()
+        .map(|s| s.is_gtk_application_prefer_dark_theme())
+        .unwrap_or(false);
+    let dark = look.resolve(system_dark);
+    if look != Look::System {
+        if let Some(settings) = gtk4::Settings::default() {
+            settings.set_gtk_application_prefer_dark_theme(dark);
+        }
+    }
+    state
+        .css
+        .load_from_string(&search_core::design::stylesheet(dark));
+}
+
+fn set_blocker_enabled(state: &Shared, enabled: bool) {
+    {
+        let mut prefs = state.prefs.lock().unwrap();
+        prefs.blocker_enabled = enabled;
+        prefs.save(&state.prefs_path);
+    }
+    if enabled {
+        compile_filter(state);
+    } else {
+        *state.filter.lock().unwrap() = None;
+        let tabs = state.tabs.lock().unwrap();
+        for tab in tabs.iter() {
+            if let Some(manager) = tab.web.user_content_manager() {
+                manager.remove_all_filters();
+            }
+        }
+    }
+}
+
+fn settings_page(title: &str, caption: &str) -> GtkBox {
+    let page = GtkBox::new(Orientation::Vertical, 12);
+    let pad = search_core::design::metrics::SETTINGS_PAD as i32;
+    page.set_margin_start(pad);
+    page.set_margin_end(pad);
+    page.set_margin_top(pad);
+    page.set_margin_bottom(pad);
+    let heading = Label::new(Some(title));
+    heading.add_css_class("search-settings-title");
+    heading.set_xalign(0.0);
+    let caption = Label::new(Some(caption));
+    caption.add_css_class("search-settings-caption");
+    caption.set_xalign(0.0);
+    caption.set_wrap(true);
+    page.append(&heading);
+    page.append(&caption);
+    page
+}
+
+fn settings_card() -> GtkBox {
+    let card = GtkBox::new(Orientation::Vertical, 8);
+    card.add_css_class("search-settings-card");
+    card
+}
+
+fn open_settings(state: &Shared) {
+    if let Some(existing) = state.settings_window.lock().unwrap().as_ref() {
+        existing.present();
+        return;
+    }
+    let window = gtk4::Window::builder()
+        .title("Search Settings")
+        .default_width(720)
+        .default_height(520)
+        .transient_for(&state.window)
+        .build();
+    window.add_css_class("search-app");
+
+    let body = GtkBox::new(Orientation::Horizontal, 0);
+    let sidebar = GtkBox::new(Orientation::Vertical, 0);
+    sidebar.add_css_class("search-sidebar");
+    sidebar.set_size_request(
+        search_core::design::metrics::SETTINGS_SIDEBAR as i32,
+        -1,
+    );
+    let list = ListBox::new();
+    list.add_css_class("search-tabs");
+    list.set_selection_mode(gtk4::SelectionMode::Single);
+    sidebar.append(&list);
+    let stack = Stack::new();
+    stack.set_hexpand(true);
+    body.append(&sidebar);
+    body.append(&stack);
+    window.set_child(Some(&body));
+
+    // Appearance: light, dark, or the system's own.
+    let appearance = settings_page(
+        "Appearance",
+        "Light, dark, or whatever your system is doing.",
+    );
+    let card = settings_card();
+    let segments = GtkBox::new(Orientation::Horizontal, 0);
+    let light_b = gtk4::ToggleButton::with_label("Light");
+    let dark_b = gtk4::ToggleButton::with_label("Dark");
+    let system_b = gtk4::ToggleButton::with_label("System");
+    for button in [&light_b, &dark_b, &system_b] {
+        button.add_css_class("search-segment");
+    }
+    dark_b.set_group(Some(&light_b));
+    system_b.set_group(Some(&light_b));
+    match state.prefs.lock().unwrap().look {
+        Look::Light => light_b.set_active(true),
+        Look::Dark => dark_b.set_active(true),
+        Look::System => system_b.set_active(true),
+    }
+    segments.append(&light_b);
+    segments.append(&dark_b);
+    segments.append(&system_b);
+    card.append(&segments);
+    appearance.append(&card);
+    stack.add_named(&appearance, Some("appearance"));
+    for (button, look) in [
+        (&light_b, Look::Light),
+        (&dark_b, Look::Dark),
+        (&system_b, Look::System),
+    ] {
+        let state = state.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                apply_look(&state, look);
+            }
+        });
+    }
+
+    // General: the search engine.
+    let general = settings_page(
+        "General",
+        "Where words go when they are not an address.",
+    );
+    let card = settings_card();
+    let engine_caption = Label::new(Some("Search engine"));
+    engine_caption.add_css_class("search-settings-caption");
+    engine_caption.set_xalign(0.0);
+    card.append(&engine_caption);
+    let titles: Vec<&str> = search_core::engine::Engine::ALL
+        .iter()
+        .map(|engine| engine.title())
+        .collect();
+    let dropdown = gtk4::DropDown::from_strings(&titles);
+    let current_engine = state.prefs.lock().unwrap().engine;
+    let current_index = search_core::engine::Engine::ALL
+        .iter()
+        .position(|engine| *engine == current_engine)
+        .unwrap_or(0);
+    dropdown.set_selected(current_index as u32);
+    card.append(&dropdown);
+    let custom_entry = Entry::new();
+    custom_entry.add_css_class("search-entry");
+    custom_entry.set_text(&state.prefs.lock().unwrap().custom_engine);
+    custom_entry.set_placeholder_text(Some("https://example.com/?q=%s"));
+    custom_entry.set_visible(current_engine == search_core::engine::Engine::Custom);
+    card.append(&custom_entry);
+    let custom_caption = Label::new(Some("Custom: use %s where the words go."));
+    custom_caption.add_css_class("search-settings-caption");
+    custom_caption.set_xalign(0.0);
+    card.append(&custom_caption);
+    general.append(&card);
+    stack.add_named(&general, Some("general"));
+    {
+        let state = state.clone();
+        let custom_entry = custom_entry.clone();
+        dropdown.connect_notify_local(Some("selected"), move |dropdown, _| {
+            let index = dropdown.selected() as usize;
+            let Some(engine) = search_core::engine::Engine::ALL.get(index) else {
+                return;
+            };
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                prefs.engine = *engine;
+                prefs.save(&state.prefs_path);
+            }
+            custom_entry.set_visible(*engine == search_core::engine::Engine::Custom);
+        });
+    }
+    {
+        let state = state.clone();
+        custom_entry.connect_changed(move |entry| {
+            let mut prefs = state.prefs.lock().unwrap();
+            prefs.custom_engine = entry.text().to_string();
+            prefs.save(&state.prefs_path);
+        });
+    }
+
+    // Privacy: the blocker toggle. The full lists and per-site
+    // pauses land with the blocker step in Tier B.
+    let privacy = settings_page(
+        "Privacy",
+        "Blocking runs before the page, inside the engine.",
+    );
+    let card = settings_card();
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let row_label = Label::new(Some("Block ads and trackers"));
+    row_label.set_hexpand(true);
+    row_label.set_xalign(0.0);
+    let switch = gtk4::Switch::new();
+    switch.set_active(state.prefs.lock().unwrap().blocker_enabled);
+    row.append(&row_label);
+    row.append(&switch);
+    card.append(&row);
+    let note = Label::new(Some(
+        "Starter list today. Full lists and per-site pauses come later.",
+    ));
+    note.add_css_class("search-settings-caption");
+    note.set_xalign(0.0);
+    note.set_wrap(true);
+    card.append(&note);
+    privacy.append(&card);
+    stack.add_named(&privacy, Some("privacy"));
+    {
+        let state = state.clone();
+        switch.connect_state_set(move |_, on| {
+            set_blocker_enabled(&state, on);
+            Propagation::Proceed
+        });
+    }
+
+    for label_text in ["Appearance", "General", "Privacy"] {
+        let row = ListBoxRow::new();
+        let label = Label::new(Some(label_text));
+        label.set_xalign(0.0);
+        row.set_child(Some(&label));
+        list.append(&row);
+    }
+    {
+        let stack = stack.clone();
+        list.connect_row_selected(move |_list, selected| {
+            let Some(row) = selected else { return };
+            let index = row.index();
+            let name = ["appearance", "general", "privacy"]
+                .get(index as usize)
+                .copied()
+                .unwrap_or("appearance");
+            stack.set_visible_child_name(name);
+        });
+    }
+    if let Some(first) = list.row_at_index(0) {
+        list.select_row(Some(&first));
+    }
+    stack.set_visible_child_name("appearance");
+
+    {
+        let state = state.clone();
+        window.connect_close_request(move |_| {
+            *state.settings_window.lock().unwrap() = None;
+            Propagation::Proceed
+        });
+    }
+    *state.settings_window.lock().unwrap() = Some(window.clone());
+    window.present();
+}
+
 fn build_ui(app: &Application) {
-    let (css_provider, initial_dark) = make_design_provider();
+    let initial_prefs = Prefs::load(&search_core::paths::prefs_file());
+    let (css_provider, initial_dark) = make_design_provider(initial_prefs.look);
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Search")
@@ -674,6 +948,9 @@ fn build_ui(app: &Application) {
         bookmarks: Mutex::new(Bookmarks::load(&search_core::paths::bookmarks_file())),
         filter: Mutex::new(None),
         download_sessions: Mutex::new(Vec::new()),
+        prefs: Mutex::new(initial_prefs),
+        prefs_path: search_core::paths::prefs_file(),
+        settings_window: Mutex::new(None),
         session_path: search_core::paths::session_file(),
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
@@ -716,7 +993,8 @@ fn build_ui(app: &Application) {
     {
         let state = state.clone();
         entry.connect_activate(move |entry| {
-            let target = search_core::address::normalize(&entry.text());
+            let template = state.prefs.lock().unwrap().search_template();
+            let target = search_core::address::normalize_with_engine(&entry.text(), &template);
             if let Some(web) = current_web(&state) {
                 web.load_uri(&target);
             }
@@ -854,6 +1132,10 @@ fn build_ui(app: &Application) {
                     show_find(&state);
                     Propagation::Stop
                 }
+                Key::comma => {
+                    open_settings(&state);
+                    Propagation::Stop
+                }
                 _ => Propagation::Proceed,
             }
         });
@@ -871,6 +1153,7 @@ fn build_ui(app: &Application) {
     // Follow the system scheme live, unless this run forced one.
     if let Some(settings) = gtk4::Settings::default() {
         let provider = css_provider.clone();
+        let state_notify = state.clone();
         let current = Arc::new(Mutex::new(initial_dark));
         settings.connect_notify_local(
             Some("gtk-application-prefer-dark-theme"),
@@ -878,7 +1161,8 @@ fn build_ui(app: &Application) {
                 if forced_dark().is_some() {
                     return;
                 }
-                let dark = settings.is_gtk_application_prefer_dark_theme();
+                let look = state_notify.prefs.lock().unwrap().look;
+                let dark = look.resolve(settings.is_gtk_application_prefer_dark_theme());
                 let mut cur = current.lock().unwrap();
                 if *cur != dark {
                     *cur = dark;
@@ -904,6 +1188,10 @@ fn build_ui(app: &Application) {
         add_tab(&state, &home_url(), "", false, true);
     }
     window.present();
+    // Screenshot runs open Settings on the front window.
+    if std::env::var_os("SEARCH_LINUX_OPEN_SETTINGS").is_some() {
+        open_settings(&state);
+    }
 }
 
 fn main() {
