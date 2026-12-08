@@ -1,0 +1,11 @@
+[package]
+name = "search-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Search browser for Linux: GTK4 shell over WebKitGTK 6.0."
+
+[dependencies]
+gtk4 = "0.10"
+webkit6 = "0.5"
+search-core = { path = "../core" }

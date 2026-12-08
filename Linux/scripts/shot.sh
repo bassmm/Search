@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Launch the app on a virtual display, load a page, and save a PNG.
+# Usage: shot.sh [url] [output.png]
+set -eu
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/search-linux-target}"
+URL="${1:-https://example.com}"
+OUT="${2:-shot.png}"
+cd "$(dirname "$0")/.." || exit 1
+
+Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
+XVFB_PID=$!
+trap 'kill $XVFB_PID 2>/dev/null || true' EXIT
+sleep 1
+
+env -u WAYLAND_DISPLAY DISPLAY=:99 GDK_BACKEND=x11 SEARCH_LINUX_HOME_URL="$URL" \
+  "$CARGO_TARGET_DIR/debug/search-linux" >/dev/null 2>&1 &
+APP_PID=$!
+sleep 8
+
+env -u WAYLAND_DISPLAY DISPLAY=:99 import -window root "$OUT"
+kill $APP_PID 2>/dev/null || true
+echo "Wrote $OUT"
