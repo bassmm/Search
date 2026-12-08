@@ -25,6 +25,10 @@ pub struct SpaceDef {
     /// before colours reads.
     #[serde(default)]
     pub colour: i32,
+    /// This space's downloads folder, when set; empty uses the
+    /// folder in Settings, as on the Mac.
+    #[serde(default)]
+    pub downloads: String,
 }
 
 impl SpaceDef {
@@ -33,6 +37,7 @@ impl SpaceDef {
             id: FIRST_SPACE_ID.to_string(),
             name: "Personal".to_string(),
             colour: 0,
+            downloads: String::new(),
         }
     }
 }
@@ -233,6 +238,7 @@ mod tests {
                     id: "work".into(),
                     name: "Work".into(),
                     colour: 1,
+                    downloads: "/home/bassam/Downloads/Work".into(),
                 },
             ],
             active_space: "work".into(),

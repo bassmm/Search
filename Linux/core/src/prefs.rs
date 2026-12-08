@@ -86,6 +86,11 @@ pub struct Prefs {
     /// nothing about it shows.
     #[serde(default)]
     pub spaces_on: bool,
+    /// Where downloads are offered first, when chosen in
+    /// Settings. Empty reads as ~/Downloads. A space with a
+    /// folder of its own overrides this for its downloads.
+    #[serde(default)]
+    pub downloads_dir: String,
 }
 
 fn default_pace() -> String {
@@ -118,6 +123,7 @@ impl Default for Prefs {
             sleeps_tabs: true,
             sleep_pace: default_pace(),
             spaces_on: false,
+            downloads_dir: String::new(),
         }
     }
 }
@@ -206,6 +212,18 @@ impl Prefs {
             None => {
                 self.dusk_sites.remove(host);
             }
+        }
+    }
+
+    /// Where a download is offered first: the space's folder
+    /// when it has one, else Settings' folder, else ~/Downloads.
+    pub fn folder_for_download(&self, space_folder: &str, home: &std::path::Path) -> std::path::PathBuf {
+        if !space_folder.is_empty() {
+            std::path::PathBuf::from(space_folder)
+        } else if !self.downloads_dir.is_empty() {
+            std::path::PathBuf::from(&self.downloads_dir)
+        } else {
+            home.join("Downloads")
         }
     }
 
@@ -326,6 +344,7 @@ mod tests {
             sleeps_tabs: false,
             sleep_pace: "sooner".into(),
             spaces_on: true,
+            downloads_dir: "/home/bassam/Downloads".into(),
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);
@@ -369,6 +388,22 @@ mod tests {
         assert_eq!(prefs.sleep_after_secs(), 10 * 60);
         prefs.sleep_pace = "whenever".into();
         assert_eq!(prefs.sleep_after_secs(), 30 * 60);
+    }
+
+    #[test]
+    fn downloads_folder_falls_back_space_then_settings_then_home() {
+        let home = std::path::Path::new("/home/bassam");
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.folder_for_download("", home), home.join("Downloads"));
+        prefs.downloads_dir = "/tmp/from-settings".into();
+        assert_eq!(
+            prefs.folder_for_download("", home),
+            std::path::PathBuf::from("/tmp/from-settings")
+        );
+        assert_eq!(
+            prefs.folder_for_download("/tmp/from-space", home),
+            std::path::PathBuf::from("/tmp/from-space")
+        );
     }
 
     #[test]
