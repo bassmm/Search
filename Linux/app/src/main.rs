@@ -91,6 +91,9 @@ struct TabState {
     split_url: String,
     split_title: String,
     split_loaded: bool,
+    // Which space this tab belongs to; the sidebar shows only
+    // the current space's rows.
+    space: String,
     row: ListBoxRow,
     // Keeps the title label reachable for later tab work (unread dot);
     // the row hierarchy owns the widget itself.
@@ -177,6 +180,14 @@ struct State {
     // Hosts whose icon download is already under way.
     favicon_fetching: Mutex<std::collections::HashSet<String>>,
     downloads_path: PathBuf,
+    // The spaces and the one on screen. Until spaces are turned
+    // on there is one Personal space with the default store.
+    spaces: Mutex<Vec<SpaceState>>,
+    current_space: Mutex<String>,
+    // Each space's front tab, remembered while switching.
+    space_front: Mutex<std::collections::HashMap<String, String>>,
+    space_box: GtkBox,
+    space_menu: Mutex<Option<gtk4::Popover>>,
     recent_closed: Mutex<Vec<search_core::session::Entry>>,
     bookmarks_bar: GtkBox,
     panels: Mutex<Panels>,
@@ -194,6 +205,14 @@ struct State {
 }
 
 type Shared = Arc<State>;
+
+/// One space as the app holds it: its name and, unless it is the
+/// first space, the network session whose store is its own.
+struct SpaceState {
+    id: String,
+    name: String,
+    session: Option<NetworkSession>,
+}
 
 #[derive(Default)]
 struct Panels {
@@ -243,34 +262,345 @@ fn current_web(state: &Shared) -> Option<WebView> {
         .map(focused_web)
 }
 
+/// The space on screen's id.
+fn current_space_id(state: &Shared) -> String {
+    state.current_space.lock().unwrap().clone()
+}
+
+/// A space's own network session, made on its directories under
+/// the data folder. The first space never gets one: it keeps
+/// the default store, so turning spaces on signs nobody out.
+fn space_session(state: &Shared, space_id: &str) -> Option<NetworkSession> {
+    if space_id == search_core::session::FIRST_SPACE_ID {
+        return None;
+    }
+    let spaces = state.spaces.lock().unwrap();
+    spaces
+        .iter()
+        .find(|space| space.id == space_id)
+        .and_then(|space| space.session.clone())
+}
+
+fn make_space_session(space_id: &str) -> NetworkSession {
+    let base = search_core::paths::data_dir()
+        .join("spaces")
+        .join(space_id);
+    let storage = base.join("storage");
+    let cache = base.join("cache");
+    let _ = std::fs::create_dir_all(&storage);
+    let _ = std::fs::create_dir_all(&cache);
+    NetworkSession::builder()
+        .data_directory(storage.to_string_lossy().into_owned())
+        .cache_directory(cache.to_string_lossy().into_owned())
+        .build()
+}
+
+/// An id no space wears yet.
+fn fresh_space_id(state: &Shared) -> String {
+    let spaces = state.spaces.lock().unwrap();
+    let mut n = spaces.len() + 1;
+    loop {
+        let id = format!("space-{n}");
+        if !spaces.iter().any(|space| space.id == id) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+/// Switch the row of tabs to another space: remember where the
+/// space left was, show the new one's front tab (making a blank
+/// tab when it has none), as the Mac's goToSpace does.
+fn switch_space(state: &Shared, space_id: &str) {
+    let exists = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces.iter().any(|space| space.id == space_id)
+    };
+    if !exists {
+        return;
+    }
+    if let Some(front) = current_tab_id(state) {
+        let old = current_space_id(state);
+        state.space_front.lock().unwrap().insert(old, front);
+    }
+    *state.current_space.lock().unwrap() = space_id.to_string();
+    refresh_space_buttons(state);
+    sync_sidebar_order(state);
+    let target = {
+        let front = state
+            .space_front
+            .lock()
+            .unwrap()
+            .get(space_id)
+            .cloned();
+        let tabs = state.tabs.lock().unwrap();
+        let in_space = |tab: &TabState| tab.space == space_id;
+        front
+            .and_then(|id| tabs.iter().find(|tab| tab.id == id && in_space(tab)).map(|tab| tab.id.clone()))
+            .or_else(|| tabs.iter().find(|tab| in_space(tab)).map(|tab| tab.id.clone()))
+    };
+    match target {
+        Some(id) => select_tab(state, &id),
+        None => {
+            add_tab(state, "about:blank", "", false, true);
+        }
+    }
+    save_session(state);
+}
+
+/// A new space, empty and on screen, signed in nowhere else.
+fn new_space(state: &Shared) {
+    let id = fresh_space_id(state);
+    let name = {
+        let spaces = state.spaces.lock().unwrap();
+        let mut n = spaces.len() + 1;
+        loop {
+            let candidate = format!("Space {n}");
+            if !spaces.iter().any(|space| space.name == candidate) {
+                break candidate;
+            }
+            n += 1;
+        }
+    };
+    let session = make_space_session(&id);
+    state.spaces.lock().unwrap().push(SpaceState {
+        id: id.clone(),
+        name,
+        session: Some(session),
+    });
+    switch_space(state, &id);
+}
+
+/// Close a space and its tabs. Its site-data folder is left
+/// behind on disk, named by its id, like a closed tab's cache.
+fn close_space(state: &Shared, space_id: &str) {
+    let (remaining_first, tab_ids) = {
+        let mut spaces = state.spaces.lock().unwrap();
+        if spaces.len() <= 1 || !spaces.iter().any(|space| space.id == space_id) {
+            return;
+        }
+        spaces.retain(|space| space.id != space_id);
+        let first = spaces[0].id.clone();
+        let tabs = state.tabs.lock().unwrap();
+        let ids: Vec<String> = tabs
+            .iter()
+            .filter(|tab| tab.space == space_id)
+            .map(|tab| tab.id.clone())
+            .collect();
+        (first, ids)
+    };
+    state.space_front.lock().unwrap().remove(space_id);
+    switch_space(state, &remaining_first);
+    for id in tab_ids {
+        close_tab(state, &id);
+    }
+    refresh_space_buttons(state);
+    save_session(state);
+}
+
+/// Rename a space and redraw its button.
+fn rename_space(state: &Shared, space_id: &str, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    {
+        let mut spaces = state.spaces.lock().unwrap();
+        if let Some(space) = spaces.iter_mut().find(|space| space.id == space_id) {
+            space.name = name.to_string();
+        }
+    }
+    refresh_space_buttons(state);
+    save_session(state);
+}
+
+/// Redraw the space buttons: one letter button per space while
+/// spaces are on, the current one washed, nothing while off.
+fn refresh_space_buttons(state: &Shared) {
+    let on = state.prefs.lock().unwrap().spaces_on;
+    state.space_box.set_visible(on);
+    clear_box(&state.space_box);
+    if !on {
+        return;
+    }
+    let current = current_space_id(state);
+    let spaces: Vec<(String, String)> = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces.iter().map(|space| (space.id.clone(), space.name.clone())).collect()
+    };
+    for (id, name) in spaces {
+        let initial: String = name
+            .chars()
+            .find(|ch| ch.is_alphanumeric())
+            .map(|ch| ch.to_uppercase().collect())
+            .unwrap_or_else(|| "?".to_string());
+        let button = Button::with_label(&initial);
+        button.add_css_class("search-space");
+        if id == current {
+            button.add_css_class("search-space-current");
+        }
+        button.set_tooltip_text(Some(&name));
+        button.set_halign(gtk4::Align::Start);
+        let state_click = state.clone();
+        let id_click = id.clone();
+        button.connect_clicked(move |button| {
+            if current_space_id(&state_click) == id_click {
+                show_space_menu(&state_click, button, &id_click);
+            } else {
+                switch_space(&state_click, &id_click);
+            }
+        });
+        state.space_box.append(&button);
+    }
+}
+
+/// The current space's menu, from its button: name it, make a
+/// new space, or close this one.
+fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
+    let name_now = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .map(|space| space.name.clone())
+            .unwrap_or_default()
+    };
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    popover.set_position(gtk4::PositionType::Top);
+    let content = GtkBox::new(Orientation::Vertical, 6);
+    content.set_margin_start(10);
+    content.set_margin_end(10);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_size_request(240, -1);
+    let heading = Label::new(Some(&name_now));
+    heading.add_css_class("search-settings-title");
+    heading.set_xalign(0.0);
+    content.append(&heading);
+    let rename_row = GtkBox::new(Orientation::Horizontal, 6);
+    let rename_entry = Entry::new();
+    rename_entry.add_css_class("search-entry");
+    rename_entry.set_text(&name_now);
+    rename_entry.set_hexpand(true);
+    let rename_button = Button::with_label("Rename");
+    rename_button.add_css_class("search-door");
+    rename_row.append(&rename_entry);
+    rename_row.append(&rename_button);
+    content.append(&rename_row);
+    let new_button = Button::with_label("New Space");
+    new_button.add_css_class("search-door");
+    new_button.set_halign(gtk4::Align::Start);
+    content.append(&new_button);
+    let can_close = state.spaces.lock().unwrap().len() > 1;
+    let close_button = Button::with_label("Close Space…");
+    close_button.add_css_class("search-door");
+    close_button.set_halign(gtk4::Align::Start);
+    close_button.set_visible(can_close);
+    content.append(&close_button);
+    popover.set_child(Some(&content));
+    *state.space_menu.lock().unwrap() = Some(popover.clone());
+    {
+        let state_r = state.clone();
+        let id_r = space_id.to_string();
+        let entry_r = rename_entry.clone();
+        let popover_r = popover.clone();
+        rename_button.connect_clicked(move |_| {
+            rename_space(&state_r, &id_r, &entry_r.text());
+            popover_r.popdown();
+        });
+        let state_e = state.clone();
+        let id_e = space_id.to_string();
+        let popover_e = popover.clone();
+        rename_entry.connect_activate(move |entry| {
+            rename_space(&state_e, &id_e, &entry.text());
+            popover_e.popdown();
+        });
+    }
+    {
+        let state_n = state.clone();
+        let popover_n = popover.clone();
+        new_button.connect_clicked(move |_| {
+            popover_n.popdown();
+            new_space(&state_n);
+        });
+    }
+    {
+        let state_c = state.clone();
+        let id_c = space_id.to_string();
+        let popover_c = popover.clone();
+        close_button.connect_clicked(move |_| {
+            popover_c.popdown();
+            let dialog = gtk4::AlertDialog::builder().build();
+            dialog.set_message("Close this space?");
+            dialog.set_detail("Its tabs are closed. This can't be undone.");
+            dialog.set_buttons(&["Cancel", "Close Space"]);
+            dialog.set_cancel_button(0);
+            dialog.set_default_button(0);
+            let state_done = state_c.clone();
+            let id_done = id_c.clone();
+            let parent = state_c.window.clone();
+            dialog.choose(
+                Some(&parent),
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    if result == Ok(1) {
+                        close_space(&state_done, &id_done);
+                    }
+                },
+            );
+        });
+    }
+    popover.popup();
+    rename_entry.grab_focus();
+    rename_entry.select_region(0, -1);
+}
+
 fn save_session(state: &Shared) {
     let visible = current_tab_id(state);
+    let space_defs: Vec<search_core::session::SpaceDef> = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces
+            .iter()
+            .map(|space| search_core::session::SpaceDef {
+                id: space.id.clone(),
+                name: space.name.clone(),
+            })
+            .collect()
+    };
     let tabs = state.tabs.lock().unwrap();
     let mut entries = Vec::new();
     let mut active = 0usize;
-    for tab in tabs.iter() {
-        if tab.private || tab.url.is_empty() || tab.url == "about:blank" {
-            continue;
+    // Grouped by space, in space order, each space's tabs in
+    // their row order (pins first, as the row draws them).
+    for def in &space_defs {
+        for tab in tabs.iter().filter(|tab| tab.space == def.id) {
+            if tab.private || tab.url.is_empty() || tab.url == "about:blank" {
+                continue;
+            }
+            if visible.as_deref() == Some(tab.id.as_str()) {
+                active = entries.len();
+            }
+            entries.push(search_core::session::Entry {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+                name: tab.name.clone(),
+                split_url: if tab.split_web.is_some() {
+                    tab.split_url.clone()
+                } else {
+                    String::new()
+                },
+                space: tab.space.clone(),
+            });
         }
-        if visible.as_deref() == Some(tab.id.as_str()) {
-            active = entries.len();
-        }
-        entries.push(search_core::session::Entry {
-            url: tab.url.clone(),
-            title: tab.title.clone(),
-            pinned: tab.pinned,
-            name: tab.name.clone(),
-            split_url: if tab.split_web.is_some() {
-                tab.split_url.clone()
-            } else {
-                String::new()
-            },
-        });
     }
     let shape = search_core::session::Shape {
         tabs: entries,
         active,
         recently_closed: state.recent_closed.lock().unwrap().clone(),
+        spaces: space_defs,
+        active_space: current_space_id(state),
     };
     search_core::session::write(&state.session_path, &shape);
 }
@@ -873,6 +1203,19 @@ fn flip_pane_focus(state: &Shared) {
 }
 
 fn select_tab(state: &Shared, id: &str) {
+    {
+        let space = {
+            let tabs = state.tabs.lock().unwrap();
+            tabs.iter().find(|tab| tab.id == id).map(|tab| tab.space.clone())
+        };
+        if let Some(space) = space {
+            state
+                .space_front
+                .lock()
+                .unwrap()
+                .insert(space, id.to_string());
+        }
+    }
     state.stack.set_visible_child_name(id);
     let (row, url, needs_load, split_load) = {
         let mut tabs = state.tabs.lock().unwrap();
@@ -948,7 +1291,8 @@ fn add_tab(
     private: bool,
     load_now: bool,
 ) -> String {
-    add_tab_pinned(state, url, title, private, load_now, false, "", "")
+    let space = current_space_id(state);
+    add_tab_pinned(state, url, title, private, load_now, false, "", "", &space)
 }
 
 fn add_tab_pinned(
@@ -960,6 +1304,7 @@ fn add_tab_pinned(
     pinned: bool,
     name: &str,
     split_url: &str,
+    space: &str,
 ) -> String {
     let id = format!("tab-{}", next_id());
     let (web, session) = if private {
@@ -967,6 +1312,13 @@ fn add_tab_pinned(
         (
             WebView::builder().network_session(&session).build(),
             Some(session),
+        )
+    } else if let Some(space_session) = space_session(state, space) {
+        (
+            WebView::builder()
+                .network_session(&space_session)
+                .build(),
+            Some(space_session),
         )
     } else {
         (WebView::new(), None)
@@ -1736,6 +2088,7 @@ fn add_tab_pinned(
         split_url: String::new(),
         split_title: String::new(),
         split_loaded: false,
+        space: space.to_string(),
         row,
         label,
         mark: mark.clone(),
@@ -1780,18 +2133,25 @@ fn add_tab_pinned(
     id
 }
 
-/// Put the sidebar rows back in tab order after a pin moved one:
-/// pinned at the head, then the rest, each in its own order.
+/// Put the sidebar rows back in tab order after a pin moved one,
+/// showing only the current space's tabs: pinned at the head,
+/// then the rest, each in its own order. Other spaces' rows are
+/// parked out of the list until their space comes on screen.
 fn sync_sidebar_order(state: &Shared) {
-    let rows: Vec<gtk4::ListBoxRow> = {
+    let current = current_space_id(state);
+    let rows: Vec<(gtk4::ListBoxRow, bool)> = {
         let tabs = state.tabs.lock().unwrap();
-        tabs.iter().map(|tab| tab.row.clone()).collect()
+        tabs.iter()
+            .map(|tab| (tab.row.clone(), tab.space == current))
+            .collect()
     };
-    for row in rows {
+    for (row, shown) in rows {
         if row.parent().is_some() {
             state.list.remove(&row);
         }
-        state.list.append(&row);
+        if shown {
+            state.list.append(&row);
+        }
     }
 }
 
@@ -1838,7 +2198,9 @@ fn awake_reason(state: &Shared, tab_id: &str) -> Option<&'static str> {
     if visible {
         return Some("on screen");
     }
-    if tab.pinned {
+    // A pin in the space on screen stays up; a parked space's
+    // pins sleep like any tab, as on the Mac.
+    if tab.pinned && tab.space == current_space_id(state) {
         return Some("pinned");
     }
     if tab.private {
@@ -2078,17 +2440,35 @@ fn close_tab(state: &Shared, id: &str) {
                 } else {
                     String::new()
                 },
+                space: tab.space.clone(),
             },
         );
         recent.truncate(search_core::session::RECENTLY_CLOSED_CAP);
     }
     state.stack.remove(&tab.pane);
-    state.list.remove(&tab.row);
+    if tab.row.parent().is_some() {
+        state.list.remove(&tab.row);
+    }
     if state.tabs.lock().unwrap().is_empty() {
         add_tab(state, "about:blank", "", false, true);
     } else if state.stack.visible_child_name().is_none() {
-        let first = state.tabs.lock().unwrap()[0].id.clone();
-        select_tab(state, &first);
+        // Land in this space if it still has tabs; otherwise the
+        // first tab anywhere, switching to its space to show it.
+        let current = current_space_id(state);
+        let fallback = {
+            let tabs = state.tabs.lock().unwrap();
+            tabs.iter()
+                .find(|tab| tab.space == current)
+                .or_else(|| tabs.first())
+                .map(|tab| (tab.id.clone(), tab.space.clone()))
+        };
+        if let Some((id, space)) = fallback {
+            if space == current {
+                select_tab(state, &id);
+            } else {
+                switch_space(state, &space);
+            }
+        }
     }
     save_session(state);
 }
@@ -2424,6 +2804,40 @@ fn open_settings(state: &Shared) {
                 prefs.save(&state.prefs_path);
             }
             pace_note.set_text(detail);
+        });
+    }
+    let spaces_row = GtkBox::new(Orientation::Horizontal, 8);
+    spaces_row.set_margin_top(4);
+    let spaces_label = Label::new(Some("Spaces"));
+    spaces_label.set_hexpand(true);
+    spaces_label.set_xalign(0.0);
+    let spaces_switch = gtk4::Switch::new();
+    spaces_switch.set_active(state.prefs.lock().unwrap().spaces_on);
+    spaces_row.append(&spaces_label);
+    spaces_row.append(&spaces_switch);
+    card.append(&spaces_row);
+    let spaces_note = Label::new(Some(
+        "Separate sets of tabs, each signed in on its own. Ctrl+1 to Ctrl+9 switches.",
+    ));
+    spaces_note.add_css_class("search-settings-caption");
+    spaces_note.set_xalign(0.0);
+    spaces_note.set_wrap(true);
+    card.append(&spaces_note);
+    {
+        let state = state.clone();
+        spaces_switch.connect_state_set(move |_, on| {
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                prefs.spaces_on = on;
+                prefs.save(&state.prefs_path);
+            }
+            if on {
+                refresh_space_buttons(&state);
+            } else {
+                switch_space(&state, search_core::session::FIRST_SPACE_ID);
+                refresh_space_buttons(&state);
+            }
+            Propagation::Proceed
         });
     }
     let import_button = Button::with_label("Import from another browser…");
@@ -5406,7 +5820,19 @@ fn reopen_closed(state: &Shared) {
         }
     };
     if let Some(entry) = entry {
-        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name, &entry.split_url);
+        let space = search_core::session::space_of(&entry);
+        let space = {
+            let spaces = state.spaces.lock().unwrap();
+            if spaces.iter().any(|candidate| candidate.id == space) {
+                space
+            } else {
+                current_space_id(state)
+            }
+        };
+        if space != current_space_id(state) {
+            switch_space(state, &space);
+        }
+        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name, &entry.split_url, &space);
         save_session(state);
     }
 }
@@ -5495,6 +5921,13 @@ fn build_ui(app: &Application) {
     scroller.set_vexpand(true);
     scroller.set_min_content_height(200);
     sidebar.append(&scroller);
+    // The space buttons, shown while spaces are on: a letter
+    // apiece above New Tab, the current one washed.
+    let space_box = GtkBox::new(Orientation::Vertical, 2);
+    space_box.set_margin_start(8);
+    space_box.set_margin_bottom(4);
+    space_box.set_visible(false);
+    sidebar.append(&space_box);
     let sidebar_new = Button::new();
     sidebar_new.add_css_class("search-door");
     sidebar_new.set_tooltip_text(Some("New Tab"));
@@ -5659,6 +6092,15 @@ fn build_ui(app: &Application) {
         passwords_cache: Mutex::new(Vec::new()),
         passwords_warmed: Mutex::new(false),
         favicon_fetching: Mutex::new(std::collections::HashSet::new()),
+        spaces: Mutex::new(vec![SpaceState {
+            id: search_core::session::FIRST_SPACE_ID.to_string(),
+            name: "Personal".to_string(),
+            session: None,
+        }]),
+        current_space: Mutex::new(search_core::session::FIRST_SPACE_ID.to_string()),
+        space_front: Mutex::new(std::collections::HashMap::new()),
+        space_box: space_box.clone(),
+        space_menu: Mutex::new(None),
         recent_closed: Mutex::new(Vec::new()),
         bookmarks_bar,
         panels: Mutex::new(Panels::default()),
@@ -5894,6 +6336,23 @@ fn build_ui(app: &Application) {
                 }
                 return Propagation::Stop;
             }
+            // Ctrl+1..9: the spaces, as in Arc and on the Mac.
+            for digit in 1..=9u32 {
+                if Key::from_name(&digit.to_string()).as_ref() == Some(&key) {
+                    if state.prefs.lock().unwrap().spaces_on {
+                        let target = {
+                            let spaces = state.spaces.lock().unwrap();
+                            spaces
+                                .get((digit - 1) as usize)
+                                .map(|space| space.id.clone())
+                        };
+                        if let Some(id) = target {
+                            switch_space(&state, &id);
+                        }
+                    }
+                    return Propagation::Stop;
+                }
+            }
             match key {
                 Key::L => {
                     state.pill.set_visible(true);
@@ -5989,25 +6448,107 @@ fn build_ui(app: &Application) {
 
     // Restore last time's tabs dormant, as the Mac app does: only the
     // page in front loads now, the rest load when first shown.
+    // Spaces come back too, each with its own store; the first
+    // space keeps the default one, as it always has.
     let saved = search_core::session::read(&state.session_path);
     *state.recent_closed.lock().unwrap() = saved.recently_closed.clone();
-    if let Some(active) = saved.restored_active() {
-        let ordered = saved.ordered();
-        // Where the saved front tab lands once pins lead the row.
-        let active = if saved.tabs[active].pinned {
-            saved.tabs[..active].iter().filter(|tab| tab.pinned).count()
-        } else {
-            saved.tabs.iter().filter(|tab| tab.pinned).count()
-                + saved.tabs[..active].iter().filter(|tab| !tab.pinned).count()
-        };
-        for entry in &ordered {
-            add_tab_pinned(&state, &entry.url, &entry.title, false, false, entry.pinned, &entry.name, &entry.split_url);
+    {
+        let defs = saved.spaces_or_default();
+        let mut spaces = Vec::new();
+        for def in &defs {
+            let session = if def.id == search_core::session::FIRST_SPACE_ID {
+                None
+            } else {
+                Some(make_space_session(&def.id))
+            };
+            spaces.push(SpaceState {
+                id: def.id.clone(),
+                name: def.name.clone(),
+                session,
+            });
         }
-        let active_id = state.tabs.lock().unwrap()[active].id.clone();
-        select_tab(&state, &active_id);
+        *state.spaces.lock().unwrap() = spaces;
+        let first_id = defs[0].id.clone();
+        let wanted = if saved.active_space.is_empty() {
+            first_id.clone()
+        } else {
+            saved.active_space.clone()
+        };
+        *state.current_space.lock().unwrap() = if defs.iter().any(|def| def.id == wanted) {
+            wanted
+        } else {
+            first_id
+        };
+    }
+    if let Some(active) = saved.restored_active() {
+        // Flattened the way restore adds them: per space, pins
+        // first; entries naming a space that no longer exists
+        // join the first space at the end.
+        let defs = saved.spaces_or_default();
+        let mut flat: Vec<search_core::session::Entry> = Vec::new();
+        for def in &defs {
+            flat.extend(saved.ordered_in(&def.id));
+        }
+        let first_id = defs[0].id.clone();
+        let orphans: Vec<search_core::session::Entry> = saved
+            .tabs
+            .iter()
+            .filter(|entry| {
+                !defs.iter().any(|def| def.id == search_core::session::space_of(entry))
+            })
+            .cloned()
+            .collect();
+        flat.extend(orphans);
+        // Where the saved front tab lands in that order: the
+        // same entry, counting identical twins in file order.
+        let raw = &saved.tabs[active];
+        let occurrence = saved.tabs[..active].iter().filter(|entry| *entry == raw).count();
+        let target_pos = flat
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| *entry == raw)
+            .nth(occurrence)
+            .map(|(pos, _)| pos);
+        let mut ids: Vec<String> = Vec::new();
+        for entry in &flat {
+            let space = search_core::session::space_of(entry);
+            let space = if defs.iter().any(|def| def.id == space) {
+                space
+            } else {
+                first_id.clone()
+            };
+            let id = add_tab_pinned(
+                &state,
+                &entry.url,
+                &entry.title,
+                false,
+                false,
+                entry.pinned,
+                &entry.name,
+                &entry.split_url,
+                &space,
+            );
+            ids.push(id);
+        }
+        match target_pos {
+            Some(pos) => {
+                let space = {
+                    let tabs = state.tabs.lock().unwrap();
+                    tabs[pos].space.clone()
+                };
+                *state.current_space.lock().unwrap() = space;
+                sync_sidebar_order(&state);
+                select_tab(&state, &ids[pos]);
+            }
+            None => {
+                sync_sidebar_order(&state);
+                add_tab(&state, &home_url(), "", false, true);
+            }
+        }
     } else {
         add_tab(&state, &home_url(), "", false, true);
     }
+    refresh_space_buttons(&state);
     window.present();
     // Screenshot runs open Settings on the front window.
     if std::env::var_os("SEARCH_LINUX_OPEN_SETTINGS").is_some() {
