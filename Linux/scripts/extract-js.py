@@ -118,3 +118,22 @@ write("veil-picker.js", picker)
 # answers fill/hasPassword calls from the browser, like the Mac.
 forms = (ROOT / "Sources" / "Search" / "Forms.swift").read_text(encoding="utf-8")
 write("forms-script.js", triple_quoted(forms, "static let script"))
+
+
+def raw_string(source: str, marker: str) -> str:
+    # A Swift raw string (#\"\"\"...\"\"\"#): its text is taken
+    # verbatim — backslashes in the JavaScript are literal, and
+    # the script holds no interpolation of its own.
+    start = source.index(marker)
+    start = source.index('#"""', start) + 4
+    end = source.index('"""#', start)
+    return source[start:end]
+
+
+# Dusk's page script and its colour engine, as Dusk.swift and
+# DuskColours.swift hold them. The engine goes where the page
+# script's /*COLOURS*/ slot sits, as Dusk.page does.
+dusk = (ROOT / "Sources" / "Search" / "Dusk.swift").read_text(encoding="utf-8")
+write("dusk-script.js", raw_string(dusk, "static let script"))
+colours = (ROOT / "Sources" / "Search" / "DuskColours.swift").read_text(encoding="utf-8")
+write("dusk-colours.js", raw_string(colours, "static let engine"))
