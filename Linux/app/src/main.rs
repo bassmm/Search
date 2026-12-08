@@ -129,6 +129,11 @@ struct TabState {
     // Where the page was scrolled when it fell asleep, to be
     // put back when it wakes.
     sleep_scroll: Option<f64>,
+    // The page's sessionStorage held through sleep, and the
+    // document-start script that writes it back on waking
+    // (see kept). Memory only, never a private tab's.
+    kept_storage: Option<String>,
+    kept_script: Option<UserScript>,
     picking: bool,
     // The last load failed on its certificate, so the lock shows
     // the site as not secure.
@@ -1567,6 +1572,7 @@ fn select_tab(state: &Shared, id: &str) {
         };
         if let Some(web) = primary {
             if !primary_url.is_empty() && primary_url != "about:blank" {
+                arm_kept_session(state, id, &web);
                 web.load_uri(&primary_url);
             }
         }
@@ -2209,6 +2215,14 @@ fn add_tab_pinned(
                 install_dusk_script(&state, &id_load, web, &started_uri);
                 apply_veil_sheet(&state, &id_load, &started_uri);
                 apply_site_settings(&state, &id_load, &started_uri);
+            } else if event == webkit6::LoadEvent::Committed {
+                // The woken page committed: its kept
+                // sessionStorage copy goes (a blank page on
+                // the way there doesn't count).
+                let uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+                if uri != "about:blank" {
+                    clear_kept_session(&state, &id_load, web);
+                }
             } else if event == webkit6::LoadEvent::Finished {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
@@ -2310,6 +2324,20 @@ fn add_tab_pinned(
                     static SLEEPING: AtomicBool = AtomicBool::new(false);
                     if !SLEEPING.swap(true, Ordering::Relaxed) {
                         sleep_tab(&state, &id_load, true);
+                    }
+                }
+                if std::env::var_os("SEARCH_LINUX_SLEEP_NOW").is_some()
+                    && std::env::var_os("SEARCH_LINUX_WAKE_AFTER").is_some()
+                {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static WAKING: AtomicBool = AtomicBool::new(false);
+                    if !WAKING.swap(true, Ordering::Relaxed) {
+                        let state_wake = state.clone();
+                        let id_wake = id_load.clone();
+                        gtk4::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(2000),
+                            move || select_tab(&state_wake, &id_wake),
+                        );
                     }
                 }
                 if std::env::var_os("SEARCH_LINUX_SHOW_CERT").is_some() {
@@ -2438,6 +2466,8 @@ fn add_tab_pinned(
         touched_ms: now_ms(),
         asleep: false,
         sleep_scroll: None,
+        kept_storage: None,
+        kept_script: None,
         picking: false,
         tls_bad: false,
         sent: None,
@@ -2580,13 +2610,72 @@ fn awake_reason(state: &Shared, tab_id: &str) -> Option<&'static str> {
     None
 }
 
+/// Before the woken page's scripts: its kept
+/// sessionStorage back in place, for this document only
+/// (see kept).
+fn arm_kept_session(state: &Shared, tab_id: &str, web: &WebView) {
+    let json = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.kept_storage.clone())
+    };
+    let Some(json) = json else {
+        return;
+    };
+    let Some(manager) = web.user_content_manager() else {
+        return;
+    };
+    let old = {
+        let mut tabs = state.tabs.lock().unwrap();
+        tabs.iter_mut()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.kept_script.take())
+    };
+    if let Some(old) = old {
+        manager.remove_script(&old);
+    }
+    let script = UserScript::new(
+        &search_core::kept::restore_script(&json),
+        UserContentInjectedFrames::TopFrame,
+        UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    );
+    manager.add_script(&script);
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.kept_script = Some(script);
+    }
+}
+
+/// The woken page committed: its kept copy goes, and the
+/// restore script with it, so a later page never gets it.
+fn clear_kept_session(state: &Shared, tab_id: &str, web: &WebView) {
+    let old = {
+        let mut tabs = state.tabs.lock().unwrap();
+        match tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            Some(tab) => {
+                tab.kept_storage = None;
+                tab.kept_script.take()
+            }
+            None => None,
+        }
+    };
+    if let Some(script) = old {
+        if let Some(manager) = web.user_content_manager() {
+            manager.remove_script(&script);
+        }
+    }
+}
+
 /// Put a tab to sleep: ask the page for anything typed and for
 /// its scroll, then let the page go. The title, address, and
 /// back-forward history stay; selecting the tab wakes it (see
 /// select_tab). `force` is the screenshot hook's way past the
 /// on-screen rule. Unlike the Mac there is no snapshot picture
-/// and sessionStorage is not carried over — the sleep is lighter
-/// here, and honestly so.
+/// — the sleep is lighter here, and honestly so. Its
+/// sessionStorage is carried over, as on the Mac (see kept).
 fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
     if !force {
         if let Some(_reason) = awake_reason(state, tab_id) {
@@ -2623,34 +2712,73 @@ fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
             }) else {
                 return;
             };
-            let state_scroll = state_typed.clone();
-            let tab_scroll = tab_typed.clone();
-            primary.evaluate_javascript(
-                "window.scrollY",
+            // Read the page's sessionStorage before its view
+            // goes (never a private tab's), to be written back
+            // on waking, as on the Mac.
+            let is_private = {
+                let tabs = state_typed.tabs.lock().unwrap();
+                tabs.iter()
+                    .find(|tab| tab.id == tab_typed)
+                    .map(|tab| tab.private)
+                    .unwrap_or(false)
+            };
+            let state_cap = state_typed.clone();
+            let tab_cap = tab_typed.clone();
+            let primary_cap = primary.clone();
+            let primary_scroll = primary_cap.clone();
+            primary_cap.evaluate_javascript(
+                if is_private {
+                    "null"
+                } else {
+                    search_core::kept::READ_JS
+                },
                 None,
                 None,
                 None::<&gtk4::gio::Cancellable>,
                 move |result| {
-                    let scroll = result
-                        .ok()
-                        .and_then(|value| value.to_string().parse::<f64>().ok());
-                    let (primary, partner) = {
-                        let mut tabs = state_scroll.tabs.lock().unwrap();
-                        match tabs.iter_mut().find(|tab| tab.id == tab_scroll) {
-                            Some(tab) => {
-                                tab.asleep = true;
-                                tab.sleep_scroll = scroll;
-                                tab.split_loaded = false;
-                                tab.label.set_opacity(0.55);
-                                (tab.web.clone(), tab.split_web.clone())
+                    let captured = if is_private {
+                        None
+                    } else {
+                        result.ok().and_then(|value| {
+                            let text = value.to_string();
+                            if text == "null" || text.is_empty() {
+                                None
+                            } else {
+                                search_core::kept::capture(text.to_string())
                             }
-                            None => return,
-                        }
+                        })
                     };
-                    primary.load_uri("about:blank");
-                    if let Some(partner) = partner {
-                        partner.load_uri("about:blank");
-                    }
+                    let state_scroll = state_cap.clone();
+                    let tab_scroll = tab_cap.clone();
+                    primary_scroll.evaluate_javascript(
+                        "window.scrollY",
+                        None,
+                        None,
+                        None::<&gtk4::gio::Cancellable>,
+                        move |result| {
+                            let scroll = result
+                                .ok()
+                                .and_then(|value| value.to_string().parse::<f64>().ok());
+                            let (primary, partner) = {
+                                let mut tabs = state_scroll.tabs.lock().unwrap();
+                                match tabs.iter_mut().find(|tab| tab.id == tab_scroll) {
+                                    Some(tab) => {
+                                        tab.asleep = true;
+                                        tab.sleep_scroll = scroll;
+                                        tab.kept_storage = captured;
+                                        tab.split_loaded = false;
+                                        tab.label.set_opacity(0.55);
+                                        (tab.web.clone(), tab.split_web.clone())
+                                    }
+                                    None => return,
+                                }
+                            };
+                            primary.load_uri("about:blank");
+                            if let Some(partner) = partner {
+                                partner.load_uri("about:blank");
+                            }
+                        },
+                    );
                 },
             );
         },

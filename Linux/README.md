@@ -132,7 +132,8 @@ window on its own Wayland socket.
    they were when next shown — the on-screen tab, pins, readers,
    loading or sounding pages, active downloads, typed input, and
    sites kept awake from their card stay up. The sleep is lighter
-   than the Mac's: no snapshot picture, no sessionStorage. And
+   than the Mac's: no snapshot picture; its sessionStorage is
+   carried over, as on the Mac. And
    split tabs: two pages side by side in one tab (Split Tab in
    the tab menu; `Ctrl+Shift+Tab` hands the address field to the
    other pane), kept across restarts. Both panes are full
