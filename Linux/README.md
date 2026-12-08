@@ -37,6 +37,13 @@ on the Windows desktop through WSLg. Building inside the WSL home
 folder is much faster than building on the Windows filesystem, which
 is why the scripts point Cargo at `~/.cache/search-linux-target`.
 
+To install like other apps (binary, desktop entry, and icon under
+`~/.local`, so Search can be the default browser):
+
+```sh
+Linux/scripts/install.sh
+```
+
 ## Screenshot proof
 
 ```sh
