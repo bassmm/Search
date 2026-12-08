@@ -117,8 +117,12 @@ window on its own Wayland socket.
    pin unpins it), Dusk (pages that stay light are darkened while
    Search is dark, measured per site and switched per site with
    `Ctrl+Shift+D`), Clear cookies and site data in Settings ›
-   Privacy, and Keep This Site Awake on the site card — kept as a
-   choice for when tab sleeping arrives.
+   Privacy, and tab sleeping: tabs left alone past the chosen
+   wait (Settings › General) give their page back and wake where
+   they were when next shown — the on-screen tab, pins, readers,
+   loading or sounding pages, active downloads, typed input, and
+   sites kept awake from their card stay up. The sleep is lighter
+   than the Mac's: no snapshot picture, no sessionStorage.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
