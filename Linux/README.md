@@ -104,7 +104,13 @@ window on its own Wayland socket.
    site-wide, HTTP challenges are answered from the cache, and
    Settings › Privacy carries the switches and the Passwords
    window (list, copy, forget, add).
-8. **Next:** the import UI.
+8. **Done:** the import window (Settings › General, and the
+   Passwords window's Bring in): Chromium-family profiles
+   (Bookmarks, History, Login Data through the Local State key),
+   Firefox profiles (places tree and history, logins through
+   key4.db's wrapping when no primary password stands), a
+   Netscape bookmarks file, and a passwords CSV. Copies are read,
+   so both browsers can keep running.
 9. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
@@ -114,5 +120,7 @@ window on its own Wayland socket.
 - Distribution WebKitGTK builds disable WebRTC today, so web video
   calls may fail where they work on macOS.
 - No Chrome extension host, no custom inspector panels, no iCloud,
-  no Handoff, and no Apple Passwords. The built-in WebKitGTK inspector
-  window is the interim answer for development tools.
+  and no Handoff. The built-in WebKitGTK inspector window is the
+  interim answer for development tools. Passwords live in the
+  desktop's Secret Service rather than iCloud Keychain, so there
+  is no sync between machines.

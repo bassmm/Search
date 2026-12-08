@@ -1342,6 +1342,15 @@ fn open_settings(state: &Shared) {
     bar_row.append(&bar_label);
     bar_row.append(&bar_switch);
     card.append(&bar_row);
+    let import_button = Button::with_label("Import from another browser…");
+    import_button.add_css_class("search-door");
+    import_button.set_halign(gtk4::Align::Start);
+    import_button.set_margin_top(4);
+    {
+        let state = state.clone();
+        import_button.connect_clicked(move |_| open_import(&state));
+    }
+    card.append(&import_button);
     general.append(&card);
     {
         let state = state.clone();
@@ -2336,12 +2345,22 @@ fn open_passwords(state: &Shared) {
     count.set_xalign(0.0);
     content.append(&count);
     let note = Label::new(Some(
-        "Kept in your desktop's password storage (the Secret Service), under Search. Bringing passwords in from another browser comes with the import step.",
+        "Kept in your desktop's password storage (the Secret Service), under Search.",
     ));
     note.add_css_class("search-settings-caption");
     note.set_xalign(0.0);
     note.set_wrap(true);
     content.append(&note);
+    let bring_in = Button::with_label("Bring in from another browser…");
+    bring_in.add_css_class("search-door");
+    bring_in.set_halign(gtk4::Align::Start);
+    {
+        let state = state.clone();
+        bring_in.connect_clicked(move |_| {
+            open_import(&state);
+        });
+    }
+    content.append(&bring_in);
     window.set_child(Some(&content));
 
     let state_list = state.clone();
@@ -2543,6 +2562,479 @@ fn refresh_password_list(state: &Shared, list: &GtkBox, count: &Label, needle: &
             }
         ));
     });
+}
+
+/// One chosen source at one profile (or every profile), and
+/// which kinds ride along.
+struct ImportSelection {
+    source: search_core::import::Source,
+    profile: Option<std::path::PathBuf>,
+    bookmarks: bool,
+    history: bool,
+    passwords: bool,
+}
+
+#[derive(Default)]
+struct ImportOutcome {
+    bookmarks: Vec<search_core::bookmarks::Bookmark>,
+    history: Vec<(String, String, u64)>,
+    logins: Vec<search_core::import::Login>,
+    never: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// Read everything the selections ask for, on a worker thread:
+/// profile files are copied before they are read, so the other
+/// browser can keep running.
+fn collect_import(
+    selections: Vec<ImportSelection>,
+    passphrase: &str,
+) -> ImportOutcome {
+    use search_core::import::{Kind, Source};
+    let mut out = ImportOutcome::default();
+    for selection in &selections {
+        let Source { kind, root, .. } = &selection.source;
+        let mut profiles = search_core::import::profiles_of(&selection.source);
+        if let Some(only) = &selection.profile {
+            profiles.retain(|path| path == only);
+        }
+        match kind {
+            Kind::Chromium => {
+                let key = if selection.passwords {
+                    std::fs::read_to_string(root.join("Local State"))
+                        .ok()
+                        .and_then(|text| search_core::import::chromium_key(&text, passphrase))
+                } else {
+                    None
+                };
+                for profile in &profiles {
+                    if selection.bookmarks {
+                        if let Ok(text) =
+                            std::fs::read_to_string(profile.join("Bookmarks"))
+                        {
+                            out.bookmarks
+                                .extend(search_core::import::chromium_bookmarks(&text));
+                        }
+                    }
+                    if selection.history {
+                        if let Some(copy) =
+                            search_core::import::snapshot(&profile.join("History"))
+                        {
+                            out.history.extend(search_core::import::chromium_history(
+                                &copy, 3000,
+                            ));
+                        }
+                    }
+                    if selection.passwords {
+                        if let Some(key) = &key {
+                            for name in ["Login Data", "Login Data For Account"] {
+                                if let Some(copy) =
+                                    search_core::import::snapshot(&profile.join(name))
+                                {
+                                    out.logins.extend(search_core::import::chromium_logins(
+                                        &copy, key,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Kind::Mozilla => {
+                for profile in &profiles {
+                    if selection.bookmarks || selection.history {
+                        if let Some(copy) =
+                            search_core::import::snapshot(&profile.join("places.sqlite"))
+                        {
+                            if selection.bookmarks {
+                                out.bookmarks.extend(search_core::import::mozilla_bookmarks(
+                                    &copy,
+                                ));
+                            }
+                            if selection.history {
+                                out.history.extend(search_core::import::mozilla_history(
+                                    &copy, 3000,
+                                ));
+                            }
+                        }
+                    }
+                    if selection.passwords {
+                        match search_core::import::mozilla_logins(profile) {
+                            Ok((logins, never)) => {
+                                out.logins.extend(logins);
+                                out.never.extend(never);
+                            }
+                            Err(search_core::import::MozillaTrouble::PrimaryPassword) => {
+                                out.notes.push(
+                                    "Firefox has a primary password set; export a CSV from Firefox and bring that in instead."
+                                        .to_string(),
+                                );
+                            }
+                            Err(search_core::import::MozillaTrouble::Unreadable) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The passphrase Chromium's Local State key is wrapped with: the
+/// one its own keyring entry holds when there is one, and
+/// Chromium's long-standing fallback when there is not.
+async fn chromium_passphrase(selections: &[ImportSelection]) -> String {
+    use search_core::import::Kind;
+    let needed = selections
+        .iter()
+        .any(|sel| sel.passwords && sel.source.kind == Kind::Chromium);
+    if !needed {
+        return String::new();
+    }
+    if let Some(store) = passwords::SecretStore::open().await {
+        for selection in selections.iter().filter(|sel| sel.source.kind == Kind::Chromium) {
+            for app in selection.source.app_names {
+                if let Some(secret) = store.find_secret(&[("application", app)]).await {
+                    if !secret.is_empty() {
+                        return secret;
+                    }
+                }
+            }
+        }
+    }
+    "peanutsalt".to_string()
+}
+
+async fn keep_imported_passwords(
+    state: &Shared,
+    logins: &[search_core::import::Login],
+) -> usize {
+    let Some(store) = passwords::SecretStore::open().await else {
+        eprintln!("import: no Secret Service to keep passwords in");
+        return 0;
+    };
+    let mut kept = 0;
+    for login in logins {
+        if store.save(&login.host, &login.user, &login.password).await.is_ok() {
+            cache_insert(
+                state,
+                search_core::passwords::Kept {
+                    server: login.host.clone(),
+                    user: login.user.clone(),
+                    created: (now_ms() / 1000) as i64,
+                },
+                login.password.clone(),
+            );
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// Run an import to its end and say what came over.
+fn run_import(
+    state: &Shared,
+    selections: Vec<ImportSelection>,
+    label: Option<Label>,
+    button: Option<Button>,
+) {
+    let state = state.clone();
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        if let Some(button) = &button {
+            button.set_sensitive(false);
+        }
+        if let Some(label) = &label {
+            label.set_text("Reading…");
+        }
+        let passphrase = chromium_passphrase(&selections).await;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(collect_import(selections, &passphrase));
+        });
+        let mut outcome = ImportOutcome::default();
+        loop {
+            match receiver.try_recv() {
+                Ok(found) => {
+                    outcome = found;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    gtk4::glib::timeout_future(std::time::Duration::from_millis(50)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !outcome.bookmarks.is_empty() {
+            let added = {
+                let mut bookmarks = state.bookmarks.lock().unwrap();
+                let added = search_core::import::merge_bookmarks(
+                    &mut bookmarks,
+                    std::mem::take(&mut outcome.bookmarks),
+                );
+                bookmarks.save(&state.bookmarks_path);
+                added
+            };
+            refresh_bookmarks_bar(&state);
+            parts.push(format!(
+                "{added} bookmark{}",
+                if added == 1 { "" } else { "s" }
+            ));
+        }
+        if !outcome.history.is_empty() {
+            let count = outcome.history.len();
+            {
+                let mut history = state.history.lock().unwrap();
+                for (url, title, at) in &outcome.history {
+                    history.record_at(url, title, *at);
+                }
+                history.save(&state.history_path);
+            }
+            refresh_completion(&state);
+            parts.push(format!("{count} history entries"));
+        }
+        if !outcome.never.is_empty() {
+            let mut prefs = state.prefs.lock().unwrap();
+            for host in &outcome.never {
+                let site = search_core::passwords::site_of(host);
+                if !prefs.password_never.contains(&site) {
+                    prefs.password_never.push(site);
+                }
+            }
+            prefs.save(&state.prefs_path);
+        }
+        if !outcome.logins.is_empty() {
+            let kept = keep_imported_passwords(&state, &outcome.logins).await;
+            if kept > 0 {
+                parts.push(format!(
+                    "{kept} password{}",
+                    if kept == 1 { "" } else { "s" }
+                ));
+            }
+        }
+        parts.extend(outcome.notes.iter().cloned());
+        let text = if parts.is_empty() {
+            "Nothing to bring over.".to_string()
+        } else {
+            parts.join(" · ")
+        };
+        eprintln!("import: {text}");
+        if let Some(label) = &label {
+            label.set_text(&text);
+        }
+        if let Some(button) = &button {
+            button.set_sensitive(true);
+        }
+    });
+}
+
+/// Bring things over: another browser's profiles on this machine,
+/// or a bookmarks or passwords file.
+fn open_import(state: &Shared) {
+    let window = gtk4::Window::new();
+    window.set_title(Some("Import"));
+    window.set_default_size(560, 520);
+    window.set_transient_for(Some(&state.window));
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    let title = Label::new(Some("Bring things over"));
+    title.add_css_class("search-settings-title");
+    title.set_xalign(0.0);
+    content.append(&title);
+    let caption = Label::new(Some(
+        "Bookmarks, history, and passwords from another browser on this machine, or from a file. Copies are read; nothing there changes.",
+    ));
+    caption.add_css_class("search-settings-caption");
+    caption.set_xalign(0.0);
+    caption.set_wrap(true);
+    content.append(&caption);
+
+    type SourceRow = (
+        search_core::import::Source,
+        gtk4::CheckButton,
+        gtk4::DropDown,
+        Vec<std::path::PathBuf>,
+    );
+    let mut sources: Vec<SourceRow> = Vec::new();
+    let mut all = search_core::import::chromium_sources();
+    all.extend(search_core::import::mozilla_sources());
+    for source in all {
+        let profiles = search_core::import::profiles_of(&source);
+        if profiles.is_empty() {
+            continue;
+        }
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let check = gtk4::CheckButton::with_label(source.name);
+        check.set_active(true);
+        check.set_hexpand(true);
+        row.append(&check);
+        let mut names = vec!["All profiles".to_string()];
+        for profile in &profiles {
+            names.push(
+                profile
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Profile".to_string()),
+            );
+        }
+        let dropdown = gtk4::DropDown::from_strings(
+            &names.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
+        );
+        row.append(&dropdown);
+        content.append(&row);
+        sources.push((source, check, dropdown, profiles));
+    }
+    if sources.is_empty() {
+        let none = Label::new(Some("No other browser's profiles were found on this machine."));
+        none.add_css_class("search-settings-caption");
+        none.set_xalign(0.0);
+        content.append(&none);
+    }
+    let kinds = GtkBox::new(Orientation::Horizontal, 14);
+    let bookmarks_check = gtk4::CheckButton::with_label("Bookmarks");
+    bookmarks_check.set_active(true);
+    let history_check = gtk4::CheckButton::with_label("History");
+    history_check.set_active(true);
+    let passwords_check = gtk4::CheckButton::with_label("Passwords");
+    passwords_check.set_active(true);
+    kinds.append(&bookmarks_check);
+    kinds.append(&history_check);
+    kinds.append(&passwords_check);
+    content.append(&kinds);
+
+    let files = GtkBox::new(Orientation::Horizontal, 8);
+    let bookmarks_file = Button::with_label("Bookmarks file…");
+    bookmarks_file.add_css_class("search-door");
+    let passwords_file = Button::with_label("Passwords file…");
+    passwords_file.add_css_class("search-door");
+    files.append(&bookmarks_file);
+    files.append(&passwords_file);
+    content.append(&files);
+
+    let result = Label::new(None);
+    result.add_css_class("search-settings-caption");
+    result.set_xalign(0.0);
+    result.set_wrap(true);
+    result.set_vexpand(true);
+    content.append(&result);
+
+    let import_button = Button::with_label("Import");
+    import_button.add_css_class("search-door");
+    import_button.set_halign(gtk4::Align::End);
+    content.append(&import_button);
+    window.set_child(Some(&content));
+
+    let rows = std::rc::Rc::new(sources);
+    {
+        let rows = rows.clone();
+        let state = state.clone();
+        let result = result.clone();
+        let button = import_button.clone();
+        let bookmarks_check = bookmarks_check.clone();
+        let history_check = history_check.clone();
+        let passwords_check = passwords_check.clone();
+        import_button.connect_clicked(move |_| {
+            let mut selections = Vec::new();
+            for (source, check, dropdown, profiles) in rows.iter() {
+                if !check.is_active() {
+                    continue;
+                }
+                let picked = dropdown.selected() as usize;
+                let profile = if picked == 0 || picked > profiles.len() {
+                    None
+                } else {
+                    Some(profiles[picked - 1].clone())
+                };
+                selections.push(ImportSelection {
+                    source: source.clone(),
+                    profile,
+                    bookmarks: bookmarks_check.is_active(),
+                    history: history_check.is_active(),
+                    passwords: passwords_check.is_active(),
+                });
+            }
+            run_import(
+                &state,
+                selections,
+                Some(result.clone()),
+                Some(button.clone()),
+            );
+        });
+    }
+    {
+        let state = state.clone();
+        let result = result.clone();
+        let button = bookmarks_file.clone();
+        bookmarks_file.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::new();
+            let parent = state.window.clone();
+            let state_open = state.clone();
+            let result_open = result.clone();
+            dialog.open(
+                Some(&parent),
+                None::<&gtk4::gio::Cancellable>,
+                move |chosen| {
+                    let Ok(file) = chosen else { return };
+                    let Some(path) = file.path() else { return };
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        result_open.set_text("That file couldn't be read.");
+                        return;
+                    };
+                    let found = search_core::bookmarks::parse(&text);
+                    let added = {
+                        let mut bookmarks = state_open.bookmarks.lock().unwrap();
+                        let added =
+                            search_core::import::merge_bookmarks(&mut bookmarks, found);
+                        bookmarks.save(&state_open.bookmarks_path);
+                        added
+                    };
+                    refresh_bookmarks_bar(&state_open);
+                    result_open.set_text(&format!(
+                        "Kept {added} bookmark{} from the file.",
+                        if added == 1 { "" } else { "s" }
+                    ));
+                },
+            );
+            let _ = &button;
+        });
+    }
+    {
+        let state = state.clone();
+        let result = result.clone();
+        passwords_file.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::new();
+            let parent = state.window.clone();
+            let state_open = state.clone();
+            let result_open = result.clone();
+            dialog.open(
+                Some(&parent),
+                None::<&gtk4::gio::Cancellable>,
+                move |chosen| {
+                    let Ok(file) = chosen else { return };
+                    let Some(path) = file.path() else { return };
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        result_open.set_text("That file couldn't be read.");
+                        return;
+                    };
+                    let logins = search_core::import::parse_passwords_csv(&text);
+                    let state_keep = state_open.clone();
+                    let result_keep = result_open.clone();
+                    result_keep.set_text("Reading…");
+                    gtk4::glib::MainContext::default().spawn_local(async move {
+                        let kept = keep_imported_passwords(&state_keep, &logins).await;
+                        result_keep.set_text(&format!(
+                            "Kept {kept} password{} from the file.",
+                            if kept == 1 { "" } else { "s" }
+                        ));
+                    });
+                },
+            );
+        });
+    }
+    window.present();
 }
 
 fn copy_text(text: &str) {
@@ -4104,6 +4596,25 @@ fn build_ui(app: &Application) {
     }
     if std::env::var_os("SEARCH_LINUX_SHOW_PASSWORDS").is_some() {
         open_passwords(&state);
+    }
+    if std::env::var_os("SEARCH_LINUX_SHOW_IMPORT").is_some() {
+        open_import(&state);
+    }
+    if std::env::var_os("SEARCH_LINUX_IMPORT_TEST").is_some() {
+        let mut all = search_core::import::chromium_sources();
+        all.extend(search_core::import::mozilla_sources());
+        let selections: Vec<ImportSelection> = all
+            .into_iter()
+            .filter(|source| !search_core::import::profiles_of(source).is_empty())
+            .map(|source| ImportSelection {
+                source,
+                profile: None,
+                bookmarks: true,
+                history: true,
+                passwords: true,
+            })
+            .collect();
+        run_import(&state, selections, None, None);
     }
     if std::env::var_os("SEARCH_LINUX_SHOW_ADDRESS").is_some() {
         state.pill.set_visible(true);

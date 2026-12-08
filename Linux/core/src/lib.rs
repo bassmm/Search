@@ -14,6 +14,7 @@ pub mod reader;
 pub mod bookmarks;
 pub mod curtain;
 pub mod history;
+pub mod import;
 pub mod passwords;
 pub mod paths;
 pub mod registrable;

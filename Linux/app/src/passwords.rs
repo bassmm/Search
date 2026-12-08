@@ -348,6 +348,35 @@ impl SecretStore {
         Ok(())
     }
 
+    /// The first secret kept under these attributes, whatever app
+    /// keeps it — used to ask another browser's keyring entry for
+    /// its Safe Storage password during an import.
+    pub async fn find_secret(&self, wanted: &[(&str, &str)]) -> Option<String> {
+        let attrs: HashMap<String, String> = wanted
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let params = (attrs,).to_variant();
+        let reply = call(
+            &self.conn,
+            SERVICE,
+            SERVICE_PATH,
+            SERVICE_IFACE,
+            "SearchItems",
+            Some(&params),
+        )
+        .await
+        .ok()?;
+        let (unlocked, locked): (Vec<ObjectPath>, Vec<ObjectPath>) =
+            reply.get().unwrap_or((Vec::new(), Vec::new()));
+        let first = unlocked
+            .into_iter()
+            .chain(locked)
+            .next()
+            .map(|path| path.as_str().to_string())?;
+        self.secret(&first).await.ok()
+    }
+
     /// Take one kept password out of the keyring for good.
     pub async fn forget(&self, item: &str) -> Result<(), String> {
         call(&self.conn, SERVICE, item, ITEM_IFACE, "Delete", None).await?;
