@@ -22,6 +22,10 @@ pub struct Entry {
     /// page's title, as on the Mac.
     #[serde(default)]
     pub name: String,
+    /// The partner page's address when the tab is split, empty
+    /// when it is not.
+    #[serde(default)]
+    pub split_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +131,7 @@ mod tests {
                     url: "https://example.com/".into(),
                     title: "Example".into(),
                     name: "Start page".into(),
+                    split_url: "https://www.rust-lang.org/".into(),
                     pinned: false,
                 },
                 Entry {
@@ -134,6 +139,7 @@ mod tests {
                     title: String::new(),
                     pinned: true,
                     name: String::new(),
+                    split_url: String::new(),
                 },
             ],
             active: 1,
@@ -142,6 +148,7 @@ mod tests {
                 title: "Closed".into(),
                 pinned: false,
                 name: String::new(),
+                split_url: String::new(),
             }],
         };
         write(&path, &shape);
@@ -169,6 +176,7 @@ mod tests {
                 title: String::new(),
                 pinned: false,
                 name: String::new(),
+                split_url: String::new(),
             });
         }
         assert_eq!(shape.recently_closed.len(), RECENTLY_CLOSED_CAP);
@@ -183,6 +191,7 @@ mod tests {
             title: String::new(),
             pinned,
             name: String::new(),
+            split_url: String::new(),
         };
         let shape = Shape {
             tabs: vec![
@@ -210,6 +219,7 @@ mod tests {
                 title: String::new(),
                 pinned: false,
                 name: String::new(),
+                split_url: String::new(),
             }],
             active: 9,
             recently_closed: Vec::new(),
