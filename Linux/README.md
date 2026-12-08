@@ -141,8 +141,12 @@ window on its own Wayland socket.
    `Ctrl+9`. The first space keeps the store from before spaces,
    so turning them on signs nobody out. A space's colour (its
    menu's Colour row) and wash strength (Subtle, Rich, Vivid)
-   wash the chrome. Each space can also keep downloads in a
-   folder of its own.
+   wash the chrome. A space can instead wear one of the Mac's
+   ready-made gradients (its menu's Gradient row), running
+   across the whole window at its strength; picking a colour
+   takes the gradient away again. Custom gradient colours
+   and the grain tile are not drawn yet. Each space can also
+   keep downloads in a folder of its own.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.

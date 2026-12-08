@@ -215,6 +215,7 @@ struct SpaceState {
     name: String,
     colour: i32,
     strength: String,
+    gradient: Option<search_core::design::SpaceGradient>,
     downloads: String,
     session: Option<NetworkSession>,
 }
@@ -267,14 +268,17 @@ fn current_web(state: &Shared) -> Option<WebView> {
         .map(focused_web)
 }
 
-/// The colour index and strength the space on screen wears.
-fn current_space_look(state: &Shared) -> (i32, String) {
+/// The colour index, strength and gradient the space on
+/// screen wears.
+fn current_space_look(
+    state: &Shared,
+) -> (i32, String, Option<search_core::design::SpaceGradient>) {
     let id = current_space_id(state);
     let spaces = state.spaces.lock().unwrap();
     spaces
         .iter()
         .find(|space| space.id == id)
-        .map(|space| (space.colour, space.strength.clone()))
+        .map(|space| (space.colour, space.strength.clone(), space.gradient.clone()))
         .unwrap_or_default()
 }
 
@@ -282,12 +286,33 @@ fn current_space_look(state: &Shared) -> (i32, String) {
 /// the stylesheet at the frame's current darkness.
 fn apply_space_wash(state: &Shared) {
     let dark = *state.dark_frame.lock().unwrap();
-    let (colour, strength) = current_space_look(state);
-    state.css.load_from_string(&search_core::design::stylesheet_with_wash_strength(
+    let (colour, strength, gradient) = current_space_look(state);
+    state.css.load_from_string(&search_core::design::stylesheet_with_look(
         dark,
         colour,
         &strength,
+        gradient.as_ref(),
     ));
+}
+
+/// Set a space's gradient, or take it away and give the
+/// space back its colour; the wash follows at once when it
+/// is the space on screen.
+fn set_space_gradient(
+    state: &Shared,
+    space_id: &str,
+    gradient: Option<search_core::design::SpaceGradient>,
+) {
+    {
+        let mut spaces = state.spaces.lock().unwrap();
+        if let Some(space) = spaces.iter_mut().find(|space| space.id == space_id) {
+            space.gradient = gradient;
+        }
+    }
+    if current_space_id(state) == space_id {
+        apply_space_wash(state);
+    }
+    save_session(state);
 }
 
 /// Set a space's wash strength; the wash follows at once when
@@ -312,6 +337,8 @@ fn set_space_colour(state: &Shared, space_id: &str, colour: i32) {
         let mut spaces = state.spaces.lock().unwrap();
         if let Some(space) = spaces.iter_mut().find(|space| space.id == space_id) {
             space.colour = colour;
+            // A colour picked replaces the gradient, as on the Mac.
+            space.gradient = None;
         }
     }
     if current_space_id(state) == space_id {
@@ -427,6 +454,7 @@ fn new_space(state: &Shared) {
         name,
         colour: 0,
         strength: String::new(),
+        gradient: None,
         downloads: String::new(),
         session: Some(session),
     });
@@ -672,6 +700,48 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     }
     content.append(&strength_row);
 
+    // The ready-made gradients, as on the Mac's Colour…
+    // picker. Picking one keeps the direction and grain the
+    // space's gradient had; Off gives the space its colour
+    // back. A custom gradient's colours are not edited here
+    // yet.
+    let gradient_row = GtkBox::new(Orientation::Horizontal, 6);
+    gradient_row.set_margin_top(8);
+    let gradient_label = gtk4::Label::new(Some("Gradient"));
+    gradient_row.append(&gradient_label);
+    {
+        let state_off = (*state).clone();
+        let id_off = space_id.to_string();
+        let off = Button::with_label("Off");
+        off.connect_clicked(move |_| {
+            set_space_gradient(&state_off, &id_off, None);
+        });
+        gradient_row.append(&off);
+    }
+    for (name, preset) in search_core::design::gradient_presets() {
+        let state_button = (*state).clone();
+        let button_id = space_id.to_string();
+        let button = Button::with_label(name);
+        button.connect_clicked(move |_| {
+            let current = {
+                let spaces = state_button.spaces.lock().unwrap();
+                spaces
+                    .iter()
+                    .find(|space| space.id == button_id)
+                    .and_then(|space| space.gradient.clone())
+                    .filter(|gradient| gradient.usable())
+            };
+            let mut gradient = preset.clone();
+            if let Some(current) = current {
+                gradient.angle = current.angle;
+                gradient.grain = current.grain;
+            }
+            set_space_gradient(&state_button, &button_id, Some(gradient));
+        });
+        gradient_row.append(&button);
+    }
+    content.append(&gradient_row);
+
     let new_button = Button::with_label("New Space");
     new_button.add_css_class("search-door");
     new_button.set_halign(gtk4::Align::Start);
@@ -752,6 +822,7 @@ fn save_session(state: &Shared) {
                 colour: space.colour,
                 downloads: space.downloads.clone(),
                 strength: space.strength.clone(),
+                gradient: space.gradient.clone(),
             })
             .collect()
     };
@@ -2767,11 +2838,12 @@ fn apply_look(state: &Shared, look: Look) {
             settings.set_gtk_application_prefer_dark_theme(dark);
         }
     }
-    let (colour, strength) = current_space_look(state);
-    state.css.load_from_string(&search_core::design::stylesheet_with_wash_strength(
+    let (colour, strength, gradient) = current_space_look(state);
+    state.css.load_from_string(&search_core::design::stylesheet_with_look(
         dark,
         colour,
         &strength,
+        gradient.as_ref(),
     ));
     *state.dark_frame.lock().unwrap() = dark;
     refresh_all_dusk(state);
@@ -6428,6 +6500,7 @@ fn build_ui(app: &Application) {
             name: "Personal".to_string(),
             colour: 0,
             strength: String::new(),
+            gradient: None,
             downloads: String::new(),
             session: None,
         }]),
@@ -6769,14 +6842,13 @@ fn build_ui(app: &Application) {
                 let mut cur = current.lock().unwrap();
                 if *cur != dark {
                     *cur = dark;
-                    let (colour, strength) = current_space_look(&state_notify);
-                    provider.load_from_string(
-                        &search_core::design::stylesheet_with_wash_strength(
-                            dark,
-                            colour,
-                            &strength,
-                        ),
-                    );
+                    let (colour, strength, gradient) = current_space_look(&state_notify);
+                    provider.load_from_string(&search_core::design::stylesheet_with_look(
+                        dark,
+                        colour,
+                        &strength,
+                        gradient.as_ref(),
+                    ));
                     *state_notify.dark_frame.lock().unwrap() = dark;
                     refresh_all_dusk(&state_notify);
                 }
@@ -6808,6 +6880,7 @@ fn build_ui(app: &Application) {
                 name: def.name.clone(),
                 colour: def.colour,
                 strength: def.strength.clone(),
+                gradient: def.gradient.clone(),
                 downloads: def.downloads.clone(),
                 session,
             });
