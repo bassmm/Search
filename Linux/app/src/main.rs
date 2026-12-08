@@ -99,6 +99,14 @@ struct TabState {
     reading: bool,
     // Dusk's filter page is on this tab's document right now.
     dusk_darkened: bool,
+    // When the tab was last looked at, for putting it to sleep.
+    touched_ms: u64,
+    // Put to sleep: the page is let go (about:blank), the title
+    // and address kept, and selecting the tab wakes it.
+    asleep: bool,
+    // Where the page was scrolled when it fell asleep, to be
+    // put back when it wakes.
+    sleep_scroll: Option<f64>,
     picking: bool,
     // The last load failed on its certificate, so the lock shows
     // the site as not secure.
@@ -617,11 +625,19 @@ fn tab_display(title: &str, url: &str, private: bool) -> String {
 fn select_tab(state: &Shared, id: &str) {
     state.stack.set_visible_child_name(id);
     let (row, url, needs_load) = {
-        let tabs = state.tabs.lock().unwrap();
-        let Some(tab) = tabs.iter().find(|tab| tab.id == id) else {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        (tab.row.clone(), tab.url.clone(), !tab.loaded)
+        tab.touched_ms = now_ms();
+        let needs_load = !tab.loaded || tab.asleep;
+        if tab.asleep {
+            // Waking: undim the row, and let the load below bring
+            // the page back (scroll restored at load finish).
+            tab.asleep = false;
+            tab.label.set_opacity(1.0);
+        }
+        (tab.row.clone(), tab.url.clone(), needs_load)
     };
     state.list.select_row(Some(&row));
     if needs_load && !url.is_empty() && url != "about:blank" {
@@ -867,6 +883,19 @@ fn add_tab_pinned(
             } else if event == webkit6::LoadEvent::Finished {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
+                // A tab being put to sleep loads about:blank on
+                // purpose: that finish is not a page, and must not
+                // overwrite the tab's address, title, or history.
+                let going_asleep = {
+                    let tabs = state.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id_load)
+                        .map(|tab| tab.asleep && page_url == "about:blank")
+                        .unwrap_or(false)
+                };
+                if going_asleep {
+                    return;
+                }
                 {
                     let mut tabs = state.tabs.lock().unwrap();
                     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_load) {
@@ -888,9 +917,32 @@ fn add_tab_pinned(
                 }
                 record_history(&state, &id_load);
                 save_session(&state);
+                // A tab waking from sleep lands back where it was.
+                let wake_scroll = {
+                    let mut tabs = state.tabs.lock().unwrap();
+                    tabs.iter_mut()
+                        .find(|tab| tab.id == id_load)
+                        .and_then(|tab| tab.sleep_scroll.take())
+                };
+                if let Some(y) = wake_scroll {
+                    web.evaluate_javascript(
+                        &format!("window.scrollTo(0,{y});"),
+                        None,
+                        None,
+                        None::<&gtk4::gio::Cancellable>,
+                        |_| {},
+                    );
+                }
                 apply_dusk(&state, &id_load, &page_url);
                 maybe_fetch_favicon(&state, &id_load, &page_url);
                 settle_sign_in(&state, &id_load);
+                if std::env::var_os("SEARCH_LINUX_SLEEP_NOW").is_some() {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static SLEEPING: AtomicBool = AtomicBool::new(false);
+                    if !SLEEPING.swap(true, Ordering::Relaxed) {
+                        sleep_tab(&state, &id_load, true);
+                    }
+                }
                 if std::env::var_os("SEARCH_LINUX_SHOW_CERT").is_some() {
                     show_certificate(&state, &id_load);
                 }
@@ -1258,6 +1310,9 @@ fn add_tab_pinned(
         loaded: false,
         reading: false,
         dusk_darkened: false,
+        touched_ms: now_ms(),
+        asleep: false,
+        sleep_scroll: None,
         picking: false,
         tls_bad: false,
         sent: None,
@@ -1324,6 +1379,145 @@ fn set_pinned(state: &Shared, id: &str) {
     close_button.set_visible(!now_pinned);
     sync_sidebar_order(state);
     save_session(state);
+}
+
+/// Why a tab must stay awake, checked without asking its page —
+/// nil when nothing keeps it. The typed-input check needs the
+/// page, so sleep_tab asks it last, after this says the way is
+/// clear. Mirrors the Mac's `awake(because:)` (Sleep.swift),
+/// minus split pairs and bench tabs, which Linux does not have.
+fn awake_reason(state: &Shared, tab_id: &str) -> Option<&'static str> {
+    let visible = current_tab_id(state).as_deref() == Some(tab_id);
+    let downloads_busy = state.downloads.lock().unwrap().any_in_progress();
+    let tabs = state.tabs.lock().unwrap();
+    let tab = tabs.iter().find(|tab| tab.id == tab_id)?;
+    if visible {
+        return Some("on screen");
+    }
+    if tab.pinned {
+        return Some("pinned");
+    }
+    if tab.private {
+        return Some("private");
+    }
+    if tab.reading {
+        return Some("reader");
+    }
+    if tab.picking {
+        return Some("pointing");
+    }
+    if tab.asleep {
+        return Some("already asleep");
+    }
+    if !tab.loaded {
+        return Some("not loaded yet");
+    }
+    if tab.url.is_empty() || tab.url == "about:blank" {
+        return Some("blank");
+    }
+    if tab.web.is_loading() {
+        return Some("still loading");
+    }
+    if tab.web.is_playing_audio() {
+        return Some("playing sound");
+    }
+    if downloads_busy {
+        return Some("downloading");
+    }
+    if let Some(host) = Curtain::host_of(&tab.url) {
+        if state.prefs.lock().unwrap().awake_kept(&host) {
+            return Some("kept awake");
+        }
+    }
+    None
+}
+
+/// Put a tab to sleep: ask the page for anything typed and for
+/// its scroll, then let the page go. The title, address, and
+/// back-forward history stay; selecting the tab wakes it (see
+/// select_tab). `force` is the screenshot hook's way past the
+/// on-screen rule. Unlike the Mac there is no snapshot picture
+/// and sessionStorage is not carried over — the sleep is lighter
+/// here, and honestly so.
+fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
+    if !force {
+        if let Some(_reason) = awake_reason(state, tab_id) {
+            return;
+        }
+    }
+    let Some(web) = tab_web(state, tab_id) else {
+        return;
+    };
+    let state_typed = state.clone();
+    let tab_typed = tab_id.to_string();
+    web.evaluate_javascript(
+        "(function(){var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.type==='password')continue;if('value' in e&&e.value!==e.defaultValue)return 'typed'}return ''})()",
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let typed = result.map(|value| value.to_string() == "typed").unwrap_or(false);
+            if typed {
+                return;
+            }
+            // Looked at since the sweep chose it? Then it stays.
+            if awake_reason(&state_typed, &tab_typed).is_some() && !force {
+                return;
+            }
+            let Some(web) = tab_web(&state_typed, &tab_typed) else {
+                return;
+            };
+            let state_scroll = state_typed.clone();
+            let tab_scroll = tab_typed.clone();
+            web.evaluate_javascript(
+                "window.scrollY",
+                None,
+                None,
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    let scroll = result
+                        .ok()
+                        .and_then(|value| value.to_string().parse::<f64>().ok());
+                    {
+                        let mut tabs = state_scroll.tabs.lock().unwrap();
+                        if let Some(tab) =
+                            tabs.iter_mut().find(|tab| tab.id == tab_scroll)
+                        {
+                            tab.asleep = true;
+                            tab.sleep_scroll = scroll;
+                            tab.label.set_opacity(0.55);
+                        }
+                    }
+                    if let Some(web) = tab_web(&state_scroll, &tab_scroll) {
+                        web.load_uri("about:blank");
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// The once-a-minute look: tabs left alone past the chosen wait
+/// are put to sleep, one by one.
+fn sweep_sleep(state: &Shared) {
+    let (enabled, wait_ms) = {
+        let prefs = state.prefs.lock().unwrap();
+        (prefs.sleeps_tabs, prefs.sleep_after_secs() * 1000)
+    };
+    if !enabled {
+        return;
+    }
+    let now = now_ms();
+    let idle: Vec<String> = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .filter(|tab| now.saturating_sub(tab.touched_ms) >= wait_ms)
+            .map(|tab| tab.id.clone())
+            .collect()
+    };
+    for id in idle {
+        sleep_tab(state, &id, false);
+    }
 }
 
 fn close_tab(state: &Shared, id: &str) {
@@ -1641,6 +1835,64 @@ fn open_settings(state: &Shared) {
     bar_row.append(&bar_label);
     bar_row.append(&bar_switch);
     card.append(&bar_row);
+    let sleep_row = GtkBox::new(Orientation::Horizontal, 8);
+    sleep_row.set_margin_top(4);
+    let sleep_label = Label::new(Some("Put tabs to sleep"));
+    sleep_label.set_hexpand(true);
+    sleep_label.set_xalign(0.0);
+    let sleep_switch = gtk4::Switch::new();
+    sleep_switch.set_active(state.prefs.lock().unwrap().sleeps_tabs);
+    sleep_row.append(&sleep_label);
+    sleep_row.append(&sleep_switch);
+    card.append(&sleep_row);
+    let pace_row = GtkBox::new(Orientation::Horizontal, 8);
+    let pace_label = Label::new(Some("How soon tabs sleep"));
+    pace_label.set_hexpand(true);
+    pace_label.set_xalign(0.0);
+    let pace_dropdown = gtk4::DropDown::from_strings(&["Later", "Normal", "Sooner"]);
+    let current_pace = state.prefs.lock().unwrap().sleep_pace.clone();
+    pace_dropdown.set_selected(match current_pace.as_str() {
+        "later" => 0,
+        "sooner" => 2,
+        _ => 1,
+    });
+    pace_row.append(&pace_label);
+    pace_row.append(&pace_dropdown);
+    card.append(&pace_row);
+    let pace_note = Label::new(Some(match current_pace.as_str() {
+        "later" => "After two hours away.",
+        "sooner" => "After ten minutes away.",
+        _ => "After half an hour away.",
+    }));
+    pace_note.add_css_class("search-settings-caption");
+    pace_note.set_xalign(0.0);
+    card.append(&pace_note);
+    {
+        let state = state.clone();
+        sleep_switch.connect_state_set(move |_, on| {
+            let mut prefs = state.prefs.lock().unwrap();
+            prefs.sleeps_tabs = on;
+            prefs.save(&state.prefs_path);
+            Propagation::Proceed
+        });
+    }
+    {
+        let state = state.clone();
+        let pace_note = pace_note.clone();
+        pace_dropdown.connect_notify_local(Some("selected"), move |dropdown, _| {
+            let (pace, detail) = match dropdown.selected() {
+                0 => ("later", "After two hours away."),
+                2 => ("sooner", "After ten minutes away."),
+                _ => ("normal", "After half an hour away."),
+            };
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                prefs.sleep_pace = pace.to_string();
+                prefs.save(&state.prefs_path);
+            }
+            pace_note.set_text(detail);
+        });
+    }
     let import_button = Button::with_label("Import from another browser…");
     import_button.add_css_class("search-door");
     import_button.set_halign(gtk4::Align::Start);
@@ -5125,6 +5377,16 @@ fn build_ui(app: &Application) {
         });
     }
     window.add_controller(keys);
+
+    // The sleeping sweep, once a minute: tabs left alone past
+    // the chosen wait are put to sleep (see sweep_sleep).
+    {
+        let state_timer = state.clone();
+        gtk4::glib::timeout_add_seconds_local(60, move || {
+            sweep_sleep(&state_timer);
+            gtk4::glib::ControlFlow::Continue
+        });
+    }
 
     {
         let state = state.clone();
