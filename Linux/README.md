@@ -111,7 +111,15 @@ window on its own Wayland socket.
    key4.db's wrapping when no primary password stands), a
    Netscape bookmarks file, and a passwords CSV. Copies are read,
    so both browsers can keep running.
-9. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
+9. **Done:** real site icons (each page loads its own, drawn small
+   by the page and posted back, then cached per host), pinned tabs
+   at the head of the sidebar (Pin Tab in the tab menu; closing a
+   pin unpins it), Dusk (pages that stay light are darkened while
+   Search is dark, measured per site and switched per site with
+   `Ctrl+Shift+D`), Clear cookies and site data in Settings ›
+   Privacy, and Keep This Site Awake on the site card — kept as a
+   choice for when tab sleeping arrives.
+10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
 
