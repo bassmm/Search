@@ -296,17 +296,69 @@ fn current_space_look(
         .unwrap_or_default()
 }
 
-/// Wash the chrome with the current space's colour, reloading
-/// the stylesheet at the frame's current darkness.
-fn apply_space_wash(state: &Shared) {
-    let dark = *state.dark_frame.lock().unwrap();
+/// The grain tile as a PNG file, made once per darkness
+/// and strength and kept beside the session: one small
+/// tile of noise the same every launch (see design).
+fn grain_png_path(dark: bool, strength: &str) -> Option<std::path::PathBuf> {
+    let name = format!(
+        "grain-{}-{}.png",
+        if dark { "dark" } else { "light" },
+        if strength.is_empty() { "subtle" } else { strength }
+    );
+    let path = search_core::paths::data_dir().join(name);
+    if path.exists() {
+        return Some(path);
+    }
+    let side = search_core::design::GRAIN_SIDE as i32;
+    let rgba = search_core::design::grain_tile_rgba(dark, strength);
+    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_bytes(
+        &gtk4::glib::Bytes::from(&rgba[..]),
+        gtk4::gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        side,
+        side,
+        side * 4,
+    );
+    let png = pixbuf.save_to_bufferv("png", &[]).ok()?;
+    std::fs::write(&path, png).ok()?;
+    Some(path)
+}
+
+/// The stylesheet for what the space on screen wears at
+/// this darkness: its gradient across the window, with
+/// its grain tile over it when it has one, else its
+/// colour's wash.
+fn current_stylesheet(state: &Shared, dark: bool) -> String {
     let (colour, strength, gradient) = current_space_look(state);
-    state.css.load_from_string(&search_core::design::stylesheet_with_look(
+    let mut css = search_core::design::stylesheet_with_look(
         dark,
         colour,
         &strength,
         gradient.as_ref(),
-    ));
+    );
+    if let Some(gradient) = &gradient {
+        if gradient.grain && gradient.usable() {
+            if let Some(css_gradient) =
+                search_core::design::gradient_css(gradient, &strength, dark)
+            {
+                if let Some(path) = grain_png_path(dark, &strength) {
+                    let url = path.to_string_lossy().replace('\\', "/");
+                    css.push_str(&format!(
+                        "window.search-app {{ background-image: url(\"file://{url}\"), {css_gradient}; }}\n"
+                    ));
+                }
+            }
+        }
+    }
+    css
+}
+
+/// Wash the chrome with the current space's colour, reloading
+/// the stylesheet at the frame's current darkness.
+fn apply_space_wash(state: &Shared) {
+    let dark = *state.dark_frame.lock().unwrap();
+    state.css.load_from_string(&current_stylesheet(state, dark));
 }
 
 /// Set a space's gradient, or take it away and give the
@@ -3081,13 +3133,7 @@ fn apply_look(state: &Shared, look: Look) {
             settings.set_gtk_application_prefer_dark_theme(dark);
         }
     }
-    let (colour, strength, gradient) = current_space_look(state);
-    state.css.load_from_string(&search_core::design::stylesheet_with_look(
-        dark,
-        colour,
-        &strength,
-        gradient.as_ref(),
-    ));
+    state.css.load_from_string(&current_stylesheet(state, dark));
     *state.dark_frame.lock().unwrap() = dark;
     refresh_all_dusk(state);
 }
@@ -7383,13 +7429,7 @@ fn build_ui(app: &Application) {
                 let mut cur = current.lock().unwrap();
                 if *cur != dark {
                     *cur = dark;
-                    let (colour, strength, gradient) = current_space_look(&state_notify);
-                    provider.load_from_string(&search_core::design::stylesheet_with_look(
-                        dark,
-                        colour,
-                        &strength,
-                        gradient.as_ref(),
-                    ));
+                    provider.load_from_string(&current_stylesheet(&state_notify, dark));
                     *state_notify.dark_frame.lock().unwrap() = dark;
                     refresh_all_dusk(&state_notify);
                 }

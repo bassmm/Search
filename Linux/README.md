@@ -148,9 +148,10 @@ window on its own Wayland socket.
    wash the chrome. A space can instead wear one of the Mac's
    ready-made gradients (its menu's Gradient row), running
    across the whole window at its strength; picking a colour
-   takes the gradient away again. Custom gradient colours
-   and the grain tile are not drawn yet. Each space can also
-   keep downloads in a folder of its own.
+   takes the gradient away again. A gradient's grain tile
+   is drawn; editing a custom gradient's colours and angle
+   is not. Each space can also keep downloads in a folder
+   of its own.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.

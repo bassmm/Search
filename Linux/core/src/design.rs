@@ -750,6 +750,39 @@ pub fn gradient_presets() -> Vec<(&'static str, SpaceGradient)> {
     ]
 }
 
+/// The grain tile's side, in pixels, as on the Mac.
+pub const GRAIN_SIDE: usize = 128;
+
+/// The grain tile's pixels (RGBA, premultiplied): one small
+/// tile of noise, the same every launch from the Mac's own
+/// little generator, half lighter and half darker than what
+/// is under it, laid over a gradient at its strength's
+/// faintness (see `Grain` in `SpaceGradient.swift`).
+pub fn grain_tile_rgba(dark: bool, strength: &str) -> Vec<u8> {
+    let base = if dark { 0.04 } else { 0.035 };
+    let opacity = base
+        * match strength {
+            "rich" => 1.25,
+            "vivid" => 1.5,
+            _ => 1.0,
+        };
+    let mut seed: u32 = 0x9E3779B9;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32
+    };
+    let mut out = Vec::with_capacity(GRAIN_SIDE * GRAIN_SIDE * 4);
+    for _ in 0..GRAIN_SIDE * GRAIN_SIDE {
+        let v = next() * 2.0 - 1.0;
+        let alpha = ((v.abs() * opacity * 255.0).round() as u32).min(255) as u8;
+        let ink = if v > 0.0 { alpha } else { 0 };
+        out.extend_from_slice(&[ink, ink, ink, alpha]);
+    }
+    out
+}
+
 /// A first gradient for a space: its colour, if it has one,
 /// into the hue beside it; Lagoon otherwise, as on the Mac.
 pub fn gradient_starting(colour: i32) -> SpaceGradient {
@@ -1046,6 +1079,38 @@ mod tests {
         let sheet = stylesheet_with_look(false, 1, "subtle", Some(&two));
         assert!(sheet.contains("window.search-app { background-image: linear-gradient(135deg, "));
         assert!(sheet.contains("background-color: transparent;"));
+    }
+
+    #[test]
+    fn grain_tile_is_the_same_noise_every_time_and_faint() {
+        let tile = grain_tile_rgba(false, "subtle");
+        assert_eq!(tile.len(), GRAIN_SIDE * GRAIN_SIDE * 4);
+        assert_eq!(tile, grain_tile_rgba(false, "subtle"), "the same tile every launch");
+        // Half lighter (premultiplied white) and half darker
+        // (premultiplied black), all of it faint.
+        let (mut lighter, mut darker, mut alpha_sum) = (0usize, 0usize, 0u64);
+        for px in tile.chunks_exact(4) {
+            if px[3] > 0 {
+                alpha_sum += px[3] as u64;
+                if px[0] == px[3] {
+                    lighter += 1;
+                } else if px[0] == 0 {
+                    darker += 1;
+                }
+            }
+        }
+        assert!(lighter > 1000 && darker > 1000, "both halves present: {lighter} {darker}");
+        let mean_alpha = alpha_sum as f32 / (GRAIN_SIDE * GRAIN_SIDE) as f32;
+        assert!(mean_alpha < 12.0, "faint: mean alpha {mean_alpha}");
+        // Stronger wash, stronger grain, as on the Mac.
+        let vivid_sum: u64 = grain_tile_rgba(false, "vivid")
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .map(|a| *a as u64)
+            .sum();
+        let vivid_mean = vivid_sum as f32 / (GRAIN_SIDE * GRAIN_SIDE) as f32;
+        assert!(vivid_mean > mean_alpha * 1.4, "vivid grain stronger than subtle");
     }
 
     #[test]
