@@ -891,6 +891,9 @@ fn add_tab_pinned(
                 apply_dusk(&state, &id_load, &page_url);
                 maybe_fetch_favicon(&state, &id_load, &page_url);
                 settle_sign_in(&state, &id_load);
+                if std::env::var_os("SEARCH_LINUX_SHOW_CERT").is_some() {
+                    show_certificate(&state, &id_load);
+                }
                 if std::env::var_os("SEARCH_LINUX_CLEAR_DATA").is_some() {
                     use std::sync::atomic::{AtomicBool, Ordering};
                     static CLEARED: AtomicBool = AtomicBool::new(false);
@@ -4175,12 +4178,20 @@ async fn fetch_cert_text(host: &str, port: u16) -> String {
     let Some(cert) = tls.peer_certificate() else {
         return "This site presented no certificate.".to_string();
     };
-    let subject = cert.property::<String>("subject-name");
-    let issuer = cert.property::<String>("issuer-name");
-    let serial = cert.property::<String>("serial-number");
+    // The accessors, not the GObject properties: this build's
+    // certificate type has no serial-number property, and
+    // reading one panics. Validity dates stand in for it.
+    let subject = cert.subject_name().unwrap_or_default().to_string();
+    let issuer = cert.issuer_name().unwrap_or_default().to_string();
+    let day = |when: Option<gtk4::glib::DateTime>| {
+        when.and_then(|date| date.format("%d %B %Y").ok())
+            .unwrap_or_default()
+    };
+    let from = day(cert.not_valid_before());
+    let until = day(cert.not_valid_after());
     let trusted = tls.peer_certificate_errors().is_empty();
     format!(
-        "Issued to: {subject}\nIssued by: {issuer}\nSerial number: {serial}\n{}",
+        "Issued to: {subject}\nIssued by: {issuer}\nValid: {from} to {until}\n{}",
         if trusted {
             "This certificate is trusted."
         } else {
