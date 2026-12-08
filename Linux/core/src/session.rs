@@ -15,6 +15,9 @@ pub struct Entry {
     pub url: String,
     #[serde(default)]
     pub title: String,
+    /// Pinned tabs live at the head of the row, as on the Mac.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +43,17 @@ impl Default for Shape {
 
 /// How many closed tabs reopening remembers.
 pub const RECENTLY_CLOSED_CAP: usize = 10;
+
+impl Shape {
+    /// Pinned entries first, keeping each group's own order, the
+    /// way the row draws them. A saved file already reads this way;
+    /// this keeps a hand-edited one honest too.
+    pub fn ordered(&self) -> Vec<Entry> {
+        let mut out: Vec<Entry> = self.tabs.iter().filter(|tab| tab.pinned).cloned().collect();
+        out.extend(self.tabs.iter().filter(|tab| !tab.pinned).cloned());
+        out
+    }
+}
 
 impl Shape {
     /// Remember a closed tab at the front of the reopening list,
@@ -108,16 +122,19 @@ mod tests {
                 Entry {
                     url: "https://example.com/".into(),
                     title: "Example".into(),
+                    pinned: false,
                 },
                 Entry {
                     url: "https://www.rust-lang.org/".into(),
                     title: String::new(),
+                    pinned: true,
                 },
             ],
             active: 1,
             recently_closed: vec![Entry {
                 url: "https://closed.example/".into(),
                 title: "Closed".into(),
+                pinned: false,
             }],
         };
         write(&path, &shape);
@@ -143,6 +160,7 @@ mod tests {
             shape.push_recent(Entry {
                 url: format!("https://example.com/{i}"),
                 title: String::new(),
+                pinned: false,
             });
         }
         assert_eq!(shape.recently_closed.len(), RECENTLY_CLOSED_CAP);
@@ -151,11 +169,37 @@ mod tests {
     }
 
     #[test]
+    fn ordered_puts_pins_first_keeping_order() {
+        let entry = |host: &str, pinned: bool| Entry {
+            url: format!("https://{host}/"),
+            title: String::new(),
+            pinned,
+        };
+        let shape = Shape {
+            tabs: vec![
+                entry("a.example", false),
+                entry("b.example", true),
+                entry("c.example", false),
+                entry("d.example", true),
+            ],
+            active: 0,
+            recently_closed: Vec::new(),
+        };
+        let ordered = shape.ordered();
+        let hosts: Vec<&str> = ordered
+            .iter()
+            .map(|tab| tab.url.strip_prefix("https://").unwrap_or_default())
+            .collect();
+        assert_eq!(hosts, vec!["b.example/", "d.example/", "a.example/", "c.example/"]);
+    }
+
+    #[test]
     fn active_clamps_into_range() {
         let shape = Shape {
             tabs: vec![Entry {
                 url: "https://example.com/".into(),
                 title: String::new(),
+                pinned: false,
             }],
             active: 9,
             recently_closed: Vec::new(),

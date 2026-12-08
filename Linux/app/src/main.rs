@@ -90,6 +90,10 @@ struct TabState {
     mark: Label,
     mark_icon: gtk4::Image,
     mark_stack: gtk4::Stack,
+    // The row's close button, hidden while pinned: a pin is put
+    // down by closing, never closed outright (see close_tab).
+    close: Button,
+    pinned: bool,
     private: bool,
     loaded: bool,
     reading: bool,
@@ -205,6 +209,7 @@ fn save_session(state: &Shared) {
         entries.push(search_core::session::Entry {
             url: tab.url.clone(),
             title: tab.title.clone(),
+            pinned: tab.pinned,
         });
     }
     let shape = search_core::session::Shape {
@@ -639,6 +644,17 @@ fn add_tab(
     private: bool,
     load_now: bool,
 ) -> String {
+    add_tab_pinned(state, url, title, private, load_now, false)
+}
+
+fn add_tab_pinned(
+    state: &Shared,
+    url: &str,
+    title: &str,
+    private: bool,
+    load_now: bool,
+    pinned: bool,
+) -> String {
     let id = format!("tab-{}", next_id());
     let (web, session) = if private {
         let session = NetworkSession::new_ephemeral();
@@ -727,6 +743,7 @@ fn add_tab(
     label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     let close = Button::from_icon_name("window-close-symbolic");
     close.add_css_class("search-tab-close");
+    close.set_visible(!pinned);
     row_box.append(&label);
     row_box.append(&close);
     row.set_child(Some(&row_box));
@@ -757,20 +774,34 @@ fn add_tab(
             tabmenu_action(&group, "site-info", &state, &id_menu, &|state, id| {
                 show_site_card(state, id);
             });
+            tabmenu_action(&group, "pin-toggle", &state, &id_menu, &|state, id| {
+                set_pinned(state, id);
+            });
             tabmenu_action(&group, "close", &state, &id_menu, &|state, id| {
                 close_tab(state, id);
             });
             tabmenu_action(&group, "close-others", &state, &id_menu, &|state, id| {
                 close_others(state, id);
             });
+            let (now_pinned, now_private) = {
+                let tabs = state.tabs.lock().unwrap();
+                tabs.iter()
+                    .find(|tab| tab.id == id_menu)
+                    .map(|tab| (tab.pinned, tab.private))
+                    .unwrap_or_default()
+            };
             let menu = gtk4::gio::Menu::new();
-            for (label, action_name) in [
+            let mut items: Vec<(&str, &str)> = vec![
                 ("Reload Tab", "tabmenu.reload"),
                 ("Duplicate Tab", "tabmenu.duplicate"),
                 ("Site Information…", "tabmenu.site-info"),
-                ("Close Tab", "tabmenu.close"),
-                ("Close Others", "tabmenu.close-others"),
-            ] {
+            ];
+            if !now_private {
+                items.push((if now_pinned { "Unpin Tab" } else { "Pin Tab" }, "tabmenu.pin-toggle"));
+            }
+            items.push(("Close Tab", "tabmenu.close"));
+            items.push(("Close Others", "tabmenu.close-others"));
+            for (label, action_name) in items {
                 menu.append(Some(label), Some(action_name));
             }
             row_menu.insert_action_group("tabmenu", Some(&group));
@@ -1200,6 +1231,8 @@ fn add_tab(
         mark: mark.clone(),
         mark_icon: mark_icon.clone(),
         mark_stack: mark_stack.clone(),
+        close: close.clone(),
+        pinned,
         private,
         loaded: false,
         reading: false,
@@ -1226,7 +1259,62 @@ fn add_tab(
     id
 }
 
+/// Put the sidebar rows back in tab order after a pin moved one:
+/// pinned at the head, then the rest, each in its own order.
+fn sync_sidebar_order(state: &Shared) {
+    let rows: Vec<gtk4::ListBoxRow> = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().map(|tab| tab.row.clone()).collect()
+    };
+    for row in rows {
+        if row.parent().is_some() {
+            state.list.remove(&row);
+        }
+        state.list.append(&row);
+    }
+}
+
+/// Pin or unpin a tab, moving it to the head block or back to the
+/// head of the loose tabs, as the Mac does. Private tabs cannot
+/// be pinned: their page must not outlive them in the row.
+fn set_pinned(state: &Shared, id: &str) {
+    let (now_pinned, close_button) = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(pos) = tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        if tabs[pos].private {
+            return;
+        }
+        let pinning = !tabs[pos].pinned;
+        let close_button = tabs[pos].close.clone();
+        let mut tab = tabs.remove(pos);
+        tab.pinned = pinning;
+        let at = if pinning {
+            // After the last pin, so letters never move under the hand.
+            tabs.iter().filter(|other| other.pinned).count()
+        } else {
+            tabs.iter().position(|other| !other.pinned).unwrap_or(tabs.len())
+        };
+        tabs.insert(at, tab);
+        (pinning, close_button)
+    };
+    close_button.set_visible(!now_pinned);
+    sync_sidebar_order(state);
+    save_session(state);
+}
+
 fn close_tab(state: &Shared, id: &str) {
+    // A pinned tab is not closed outright: closing puts it down
+    // as a loose tab. Only Unpin (or closing again) removes it.
+    let is_pinned = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().find(|tab| tab.id == id).map(|tab| tab.pinned).unwrap_or(false)
+    };
+    if is_pinned {
+        set_pinned(state, id);
+        return;
+    }
     let removed = {
         let mut tabs = state.tabs.lock().unwrap();
         let pos = tabs.iter().position(|tab| tab.id == id);
@@ -1240,6 +1328,7 @@ fn close_tab(state: &Shared, id: &str) {
             search_core::session::Entry {
                 url: tab.url.clone(),
                 title: tab.title.clone(),
+                pinned: false,
             },
         );
         recent.truncate(search_core::session::RECENTLY_CLOSED_CAP);
@@ -3272,7 +3361,10 @@ fn duplicate_tab(state: &Shared, id: &str) {
 fn close_others(state: &Shared, id: &str) {
     let others: Vec<String> = {
         let tabs = state.tabs.lock().unwrap();
-        tabs.iter().filter(|tab| tab.id != id).map(|tab| tab.id.clone()).collect()
+        tabs.iter()
+            .filter(|tab| tab.id != id && !tab.pinned)
+            .map(|tab| tab.id.clone())
+            .collect()
     };
     for other in others {
         close_tab(state, &other);
@@ -4764,8 +4856,16 @@ fn build_ui(app: &Application) {
     let saved = search_core::session::read(&state.session_path);
     *state.recent_closed.lock().unwrap() = saved.recently_closed.clone();
     if let Some(active) = saved.restored_active() {
-        for entry in &saved.tabs {
-            add_tab(&state, &entry.url, &entry.title, false, false);
+        let ordered = saved.ordered();
+        // Where the saved front tab lands once pins lead the row.
+        let active = if saved.tabs[active].pinned {
+            saved.tabs[..active].iter().filter(|tab| tab.pinned).count()
+        } else {
+            saved.tabs.iter().filter(|tab| tab.pinned).count()
+                + saved.tabs[..active].iter().filter(|tab| !tab.pinned).count()
+        };
+        for entry in &ordered {
+            add_tab_pinned(&state, &entry.url, &entry.title, false, false, entry.pinned);
         }
         let active_id = state.tabs.lock().unwrap()[active].id.clone();
         select_tab(&state, &active_id);
