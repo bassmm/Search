@@ -134,6 +134,8 @@ struct TabState {
     // password-only second step is saved under.
     named: Option<(String, String, u64)>,
     veil_sheet: Option<UserStyleSheet>,
+    // The partner pane's veil sheet, when split.
+    veil_sheet_split: Option<UserStyleSheet>,
     url: String,
     title: String,
     // Keeps a private tab's ephemeral session alive for the tab's life.
@@ -1165,13 +1167,15 @@ fn tab_display(title: &str, url: &str, private: bool, name: &str) -> String {
     }
 }
 
-/// The partner pane's wiring: its own address, title, history,
-/// zoom, Dusk, and icon, kept apart from the primary page's.
-/// Deliberately lighter than the primary's (no forms watcher, no
-/// veil, no context menu of its own in this first cut) — the
-/// pane is a page beside the page, driven through the same
-/// address field when focused.
+/// The partner pane's wiring: the same handlers as the primary
+/// (forms watcher, veil, context menu, requests), plus its own
+/// address, title, history, zoom, Dusk, and icon, kept apart
+/// from the primary page's. The pane is a page beside the page,
+/// driven through the same address field when focused.
 fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
+    register_tab_handlers(state, tab_id.to_string(), web, true);
+    wire_web_menu(state, tab_id.to_string(), web);
+    wire_web_requests(state, tab_id.to_string(), web);
     let state_w = state.clone();
     let id_w = tab_id.to_string();
     web.connect_load_changed(move |web, event| {
@@ -1199,6 +1203,7 @@ fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
                         .unwrap_or(false)
                 };
                 apply_pane_settings(&state_w, web, private, &uri);
+                apply_veil_sheet_to(&state_w, &id_w, &uri, web, true);
             }
             webkit6::LoadEvent::Finished => {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
@@ -1457,6 +1462,340 @@ fn select_tab(state: &Shared, id: &str) {
     save_session(state);
 }
 
+/// The page-side handlers every pane gets: the hide-element
+/// picker, the forms watcher, and the icon loader, registered
+/// on this webview's content manager. partner panes keep
+/// their own address and rules apart from the primary's.
+fn register_tab_handlers(state: &Shared, id: String, web: &WebView, partner: bool) {
+    // The hide-element picker lives in the page from the start, so
+    // the first click of a pointing session always lands. It only
+    // speaks when pointed with.
+    if let Some(manager) = web.user_content_manager() {
+        manager.register_script_message_handler("officeVeil", None);
+        let picker = UserScript::new(
+            search_core::curtain::PICKER_JS,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        );
+        manager.add_script(&picker);
+        let state_msg = state.clone();
+        let id_msg = id.clone();
+        let web_src = web.clone();
+        manager.connect_script_message_received(Some("officeVeil"), move |_, value| {
+            veil_message(&state_msg, &id_msg, value, &web_src, partner);
+        });
+    }
+    // The Mac app's forms script, watching sign-ins: what was
+    // sent, whether the boxes are still there, and filling.
+    if let Some(manager) = web.user_content_manager() {
+        manager.register_script_message_handler("officeForms", None);
+        let forms = UserScript::new(
+            search_core::passwords::FORMS_JS,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        );
+        manager.add_script(&forms);
+        let state_msg = state.clone();
+        let id_msg = id.clone();
+        manager.connect_script_message_received(Some("officeForms"), move |_, value| {
+            forms_message(&state_msg, &id_msg, value);
+        });
+        manager.register_script_message_handler("officeFavicon", None);
+        let state_fav = state.clone();
+        let id_fav = id.clone();
+        manager.connect_script_message_received(Some("officeFavicon"), move |_, value| {
+            favicon_message(&state_fav, &id_fav, value);
+        });
+    }
+}
+
+/// The page context menu every pane gets (see add_tab).
+fn wire_web_menu(state: &Shared, id: String, web: &WebView) {
+    {
+        let state = state.clone();
+        let id_menu = id.clone();
+        web.connect_context_menu(move |web, menu, hit| {
+            let state = state.clone();
+            let id = id_menu.clone();
+            let web = web.clone();
+            let link = hit.link_uri().map(|uri| uri.to_string());
+            let image = hit.image_uri().map(|uri| uri.to_string());
+            let media = hit.media_uri().map(|uri| uri.to_string());
+            let mut had_target = false;
+            if let Some(uri) = &link {
+                had_target = true;
+                let state_open = state.clone();
+                let uri_open = uri.clone();
+                menu.append(&ctx_item(
+                    "search-open-link",
+                    "Open Link in New Tab",
+                    move || {
+                        add_tab(&state_open, &uri_open, "", false, true);
+                    },
+                ));
+                let state_private = state.clone();
+                let uri_private = uri.clone();
+                menu.append(&ctx_item(
+                    "search-open-private",
+                    "Open Link in Private Tab",
+                    move || {
+                        add_tab(&state_private, &uri_private, "", true, true);
+                    },
+                ));
+                let uri_copy = uri.clone();
+                menu.append(&ctx_item("search-copy-link", "Copy Link Address", move || {
+                    copy_text(&uri_copy);
+                }));
+            }
+            if let Some(uri) = &image {
+                had_target = true;
+                let uri_copy = uri.clone();
+                menu.append(&ctx_item("search-copy-image", "Copy Image Address", move || {
+                    copy_text(&uri_copy);
+                }));
+                let web_save = web.clone();
+                let uri_save = uri.clone();
+                menu.append(&ctx_item("search-save-image", "Save Image As…", move || {
+                    let _ = web_save.download_uri(&uri_save);
+                }));
+            }
+            if let Some(uri) = &media {
+                had_target = true;
+                let web_save = web.clone();
+                let uri_save = uri.clone();
+                menu.append(&ctx_item("search-save-media", "Save Media As…", move || {
+                    let _ = web_save.download_uri(&uri_save);
+                }));
+            }
+            if had_target {
+                menu.append(&webkit6::ContextMenuItem::new_separator());
+            }
+            if !hit.context_is_editable() {
+                let state_hide = state.clone();
+                let id_hide = id.clone();
+                let web_hide = web.clone();
+                menu.append(&ctx_item("search-hide-element", "Hide Element…", move || {
+                    let picking = {
+                        let tabs = state_hide.tabs.lock().unwrap();
+                        tabs.iter().find(|tab| tab.id == id_hide).map(|tab| tab.picking).unwrap_or(false)
+                    };
+                    if !picking {
+                        toggle_picking_in(&state_hide, &id_hide, &web_hide);
+                    }
+                }));
+            }
+            let extras = <WebView as webkit6::prelude::WebViewExt>::settings(&web)
+                .map(|settings| settings.property::<bool>("enable-developer-extras"))
+                .unwrap_or(false);
+            let has_inspect = menu
+                .items()
+                .iter()
+                .any(|item| item.stock_action() == webkit6::ContextMenuAction::InspectElement);
+            if extras && !has_inspect {
+                let web_inspect = web.clone();
+                menu.append(&ctx_item("search-inspect", "Inspect Element", move || {
+                    if let Some(inspector) = web_inspect.inspector() {
+                        inspector.show();
+                    }
+                }));
+            }
+            let state_card = state.clone();
+            let id_card = id.clone();
+            menu.append(&ctx_item("search-site-info", "Site Information…", move || {
+                show_site_card(&state_card, &id_card);
+            }));
+            true
+        });
+    }
+}
+
+/// The requests every pane answers the same way: permissions,
+/// notifications, printing, certificate failures, the site's
+/// own icon, form submits, and HTTP authentication.
+fn wire_web_requests(state: &Shared, id: String, web: &WebView) {
+    {
+        let state = state.clone();
+        let id_perm = id.clone();
+        web.connect_permission_request(move |web, request| {
+            permission_decided(&state, &id_perm, web, request)
+        });
+    }
+    {
+        let state = state.clone();
+        let id_note = id.clone();
+        web.connect_show_notification(move |_, notification| {
+            let view_notification = gtk4::gio::Notification::new(&notification.title().unwrap_or_default());
+            if let Some(body) = notification.body() {
+                view_notification.set_body(Some(&body));
+            }
+            let tag = notification
+                .tag()
+                .map(|tag| tag.to_string())
+                .unwrap_or_else(|| format!("search-notification-{}", notification.id()));
+            if let Some(app) = state.window.application() {
+                app.send_notification(Some(&tag), &view_notification);
+            }
+            let state_click = state.clone();
+            let id_click = id_note.clone();
+            notification.connect_clicked(move |_| {
+                select_tab(&state_click, &id_click);
+                state_click.window.present();
+            });
+            true
+        });
+    }
+    {
+        let window = state.window.clone();
+        web.connect_print(move |_, operation| {
+            operation.run_dialog(Some(&window));
+            true
+        });
+    }
+    {
+        let state = state.clone();
+        let id_tls = id.clone();
+        web.connect_load_failed_with_tls_errors(move |_, _, _, _| {
+            {
+                let mut tabs = state.tabs.lock().unwrap();
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_tls) {
+                    tab.tls_bad = true;
+                }
+            }
+            update_lock_icon(&state);
+            false
+        });
+    }
+    {
+        // The site's icon, when WebKit has one: onto the tab's
+        // mark, into the cache, and into the bookmarks bar.
+        let state = state.clone();
+        let id_fav = id.clone();
+        web.connect_favicon_notify(move |web| {
+            let Some(texture) = web.favicon() else {
+                return;
+            };
+            let url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+            store_favicon(&url, &texture);
+            {
+                let tabs = state.tabs.lock().unwrap();
+                if let Some(tab) = tabs.iter().find(|tab| tab.id == id_fav) {
+                    tab.mark_icon.set_paintable(Some(&texture));
+                    tab.mark_stack.set_visible_child_name("icon");
+                }
+            }
+            refresh_bookmarks_bar(&state);
+        });
+    }
+    {
+        // A form on its way out: let the script say what is in
+        // its boxes before the page goes.
+        web.connect_decide_policy(move |web, decision, kind| {
+            if kind == webkit6::PolicyDecisionType::NavigationAction {
+                if let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() {
+                    if let Some(mut action) = nav.navigation_action() {
+                        if action.navigation_type() == webkit6::NavigationType::FormSubmitted {
+                            web.evaluate_javascript(
+                                "window.__officeForms && window.__officeForms.sent && window.__officeForms.sent();",
+                                None,
+                                None,
+                                None::<&gtk4::gio::Cancellable>,
+                                |_| {},
+                            );
+                        }
+                    }
+                }
+            }
+            false
+        });
+    }
+    {
+        // HTTP authentication: a password read this run answers
+        // at once. Otherwise WebKit asks as usual, the cache is
+        // warmed for next time, and what was given may be kept.
+        let state_auth = state.clone();
+        let id_auth = id.clone();
+        web.connect_authenticate(move |_, request| {
+            let state = state_auth.clone();
+            let id = id_auth.clone();
+            let host = request.host().map(|text| text.to_string()).unwrap_or_default();
+            let hint = request
+                .proposed_credential()
+                .map(|mut credential| credential.username().map(|text| text.to_string()).unwrap_or_default())
+                .unwrap_or_default();
+            let cached = {
+                let cache = state.passwords_cache.lock().unwrap();
+                let kept: Vec<search_core::passwords::Kept> =
+                    cache.iter().map(|(item, _)| item.clone()).collect();
+                search_core::passwords::pick(&kept, &host, &hint).map(|picked| {
+                    let secret = cache
+                        .iter()
+                        .find(|(item, _)| item == picked)
+                        .map(|(_, secret)| secret.clone())
+                        .unwrap_or_default();
+                    (picked.user.clone(), secret)
+                })
+            };
+            if let Some((user, secret)) = cached {
+                if !secret.is_empty() {
+                    let credential = webkit6::Credential::new(
+                        &user,
+                        &secret,
+                        webkit6::CredentialPersistence::None,
+                    );
+                    request.authenticate(Some(&credential));
+                    return true;
+                }
+            }
+            request.set_can_save_credentials(true);
+            let state_capture = state.clone();
+            let id_capture = id.clone();
+            request.connect_authenticated(move |request, credential| {
+                let mut credential = credential.clone();
+                let (user, password) = (
+                    credential.username().map(|text| text.to_string()),
+                    credential.password().map(|text| text.to_string()),
+                );
+                let (Some(user), Some(password)) = (user, password) else {
+                    return;
+                };
+                if password.is_empty() {
+                    return;
+                }
+                let private = {
+                    let tabs = state_capture.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id_capture)
+                        .map(|tab| tab.private)
+                        .unwrap_or(false)
+                };
+                if private {
+                    return;
+                }
+                let host = request.host().map(|text| text.to_string()).unwrap_or_default();
+                if host.is_empty() {
+                    return;
+                }
+                offer_save(
+                    &state_capture,
+                    &id_capture,
+                    SentSignIn {
+                        host: bare_host(&host),
+                        user,
+                        password,
+                        at_ms: now_ms(),
+                    },
+                );
+            });
+            warm_password_cache(&state_auth);
+            false
+        });
+    }
+}
+
 fn add_tab(
     state: &Shared,
     url: &str,
@@ -1506,50 +1845,7 @@ fn add_tab_pinned(
     } else if let Some(default_session) = web.network_session() {
         wire_downloads(state, &default_session);
     }
-    // The hide-element picker lives in the page from the start, so
-    // the first click of a pointing session always lands. It only
-    // speaks when pointed with.
-    if let Some(manager) = web.user_content_manager() {
-        manager.register_script_message_handler("officeVeil", None);
-        let picker = UserScript::new(
-            search_core::curtain::PICKER_JS,
-            UserContentInjectedFrames::AllFrames,
-            UserScriptInjectionTime::Start,
-            &[],
-            &[],
-        );
-        manager.add_script(&picker);
-        let state_msg = state.clone();
-        let id_msg = id.clone();
-        manager.connect_script_message_received(Some("officeVeil"), move |_, value| {
-            veil_message(&state_msg, &id_msg, value);
-        });
-    }
-    // The Mac app's forms script, watching sign-ins: what was
-    // sent, whether the boxes are still there, and filling.
-    if let Some(manager) = web.user_content_manager() {
-        manager.register_script_message_handler("officeForms", None);
-        let forms = UserScript::new(
-            search_core::passwords::FORMS_JS,
-            UserContentInjectedFrames::AllFrames,
-            UserScriptInjectionTime::Start,
-            &[],
-            &[],
-        );
-        manager.add_script(&forms);
-        let state_msg = state.clone();
-        let id_msg = id.clone();
-        manager.connect_script_message_received(Some("officeForms"), move |_, value| {
-            forms_message(&state_msg, &id_msg, value);
-        });
-        manager.register_script_message_handler("officeFavicon", None);
-        let state_fav = state.clone();
-        let id_fav = id.clone();
-        manager.connect_script_message_received(Some("officeFavicon"), move |_, value| {
-            favicon_message(&state_fav, &id_fav, value);
-        });
-    }
-
+    register_tab_handlers(state, id.clone(), &web, false);
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
     let mark = Label::new(Some(&mark_text(if name.is_empty() { title } else { name }, url)));
@@ -1961,279 +2257,8 @@ fn add_tab_pinned(
         }
     }
 
-    {
-        let state = state.clone();
-        let id_menu = id.clone();
-        web.connect_context_menu(move |web, menu, hit| {
-            let state = state.clone();
-            let id = id_menu.clone();
-            let web = web.clone();
-            let link = hit.link_uri().map(|uri| uri.to_string());
-            let image = hit.image_uri().map(|uri| uri.to_string());
-            let media = hit.media_uri().map(|uri| uri.to_string());
-            let mut had_target = false;
-            if let Some(uri) = &link {
-                had_target = true;
-                let state_open = state.clone();
-                let uri_open = uri.clone();
-                menu.append(&ctx_item(
-                    "search-open-link",
-                    "Open Link in New Tab",
-                    move || {
-                        add_tab(&state_open, &uri_open, "", false, true);
-                    },
-                ));
-                let state_private = state.clone();
-                let uri_private = uri.clone();
-                menu.append(&ctx_item(
-                    "search-open-private",
-                    "Open Link in Private Tab",
-                    move || {
-                        add_tab(&state_private, &uri_private, "", true, true);
-                    },
-                ));
-                let uri_copy = uri.clone();
-                menu.append(&ctx_item("search-copy-link", "Copy Link Address", move || {
-                    copy_text(&uri_copy);
-                }));
-            }
-            if let Some(uri) = &image {
-                had_target = true;
-                let uri_copy = uri.clone();
-                menu.append(&ctx_item("search-copy-image", "Copy Image Address", move || {
-                    copy_text(&uri_copy);
-                }));
-                let web_save = web.clone();
-                let uri_save = uri.clone();
-                menu.append(&ctx_item("search-save-image", "Save Image As…", move || {
-                    let _ = web_save.download_uri(&uri_save);
-                }));
-            }
-            if let Some(uri) = &media {
-                had_target = true;
-                let web_save = web.clone();
-                let uri_save = uri.clone();
-                menu.append(&ctx_item("search-save-media", "Save Media As…", move || {
-                    let _ = web_save.download_uri(&uri_save);
-                }));
-            }
-            if had_target {
-                menu.append(&webkit6::ContextMenuItem::new_separator());
-            }
-            if !hit.context_is_editable() {
-                let state_hide = state.clone();
-                let id_hide = id.clone();
-                menu.append(&ctx_item("search-hide-element", "Hide Element…", move || {
-                    let picking = {
-                        let tabs = state_hide.tabs.lock().unwrap();
-                        tabs.iter().find(|tab| tab.id == id_hide).map(|tab| tab.picking).unwrap_or(false)
-                    };
-                    if !picking {
-                        toggle_picking(&state_hide);
-                    }
-                }));
-            }
-            let extras = <WebView as webkit6::prelude::WebViewExt>::settings(&web)
-                .map(|settings| settings.property::<bool>("enable-developer-extras"))
-                .unwrap_or(false);
-            let has_inspect = menu
-                .items()
-                .iter()
-                .any(|item| item.stock_action() == webkit6::ContextMenuAction::InspectElement);
-            if extras && !has_inspect {
-                let web_inspect = web.clone();
-                menu.append(&ctx_item("search-inspect", "Inspect Element", move || {
-                    if let Some(inspector) = web_inspect.inspector() {
-                        inspector.show();
-                    }
-                }));
-            }
-            let state_card = state.clone();
-            let id_card = id.clone();
-            menu.append(&ctx_item("search-site-info", "Site Information…", move || {
-                show_site_card(&state_card, &id_card);
-            }));
-            true
-        });
-    }
-    {
-        let state = state.clone();
-        let id_perm = id.clone();
-        web.connect_permission_request(move |web, request| {
-            permission_decided(&state, &id_perm, web, request)
-        });
-    }
-    {
-        let state = state.clone();
-        let id_note = id.clone();
-        web.connect_show_notification(move |_, notification| {
-            let view_notification = gtk4::gio::Notification::new(&notification.title().unwrap_or_default());
-            if let Some(body) = notification.body() {
-                view_notification.set_body(Some(&body));
-            }
-            let tag = notification
-                .tag()
-                .map(|tag| tag.to_string())
-                .unwrap_or_else(|| format!("search-notification-{}", notification.id()));
-            if let Some(app) = state.window.application() {
-                app.send_notification(Some(&tag), &view_notification);
-            }
-            let state_click = state.clone();
-            let id_click = id_note.clone();
-            notification.connect_clicked(move |_| {
-                select_tab(&state_click, &id_click);
-                state_click.window.present();
-            });
-            true
-        });
-    }
-    {
-        let window = state.window.clone();
-        web.connect_print(move |_, operation| {
-            operation.run_dialog(Some(&window));
-            true
-        });
-    }
-    {
-        let state = state.clone();
-        let id_tls = id.clone();
-        web.connect_load_failed_with_tls_errors(move |_, _, _, _| {
-            {
-                let mut tabs = state.tabs.lock().unwrap();
-                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_tls) {
-                    tab.tls_bad = true;
-                }
-            }
-            update_lock_icon(&state);
-            false
-        });
-    }
-    {
-        // The site's icon, when WebKit has one: onto the tab's
-        // mark, into the cache, and into the bookmarks bar.
-        let state = state.clone();
-        let id_fav = id.clone();
-        web.connect_favicon_notify(move |web| {
-            let Some(texture) = web.favicon() else {
-                return;
-            };
-            let url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
-            store_favicon(&url, &texture);
-            {
-                let tabs = state.tabs.lock().unwrap();
-                if let Some(tab) = tabs.iter().find(|tab| tab.id == id_fav) {
-                    tab.mark_icon.set_paintable(Some(&texture));
-                    tab.mark_stack.set_visible_child_name("icon");
-                }
-            }
-            refresh_bookmarks_bar(&state);
-        });
-    }
-    {
-        // A form on its way out: let the script say what is in
-        // its boxes before the page goes.
-        web.connect_decide_policy(move |web, decision, kind| {
-            if kind == webkit6::PolicyDecisionType::NavigationAction {
-                if let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() {
-                    if let Some(mut action) = nav.navigation_action() {
-                        if action.navigation_type() == webkit6::NavigationType::FormSubmitted {
-                            web.evaluate_javascript(
-                                "window.__officeForms && window.__officeForms.sent && window.__officeForms.sent();",
-                                None,
-                                None,
-                                None::<&gtk4::gio::Cancellable>,
-                                |_| {},
-                            );
-                        }
-                    }
-                }
-            }
-            false
-        });
-    }
-    {
-        // HTTP authentication: a password read this run answers
-        // at once. Otherwise WebKit asks as usual, the cache is
-        // warmed for next time, and what was given may be kept.
-        let state_auth = state.clone();
-        let id_auth = id.clone();
-        web.connect_authenticate(move |_, request| {
-            let state = state_auth.clone();
-            let id = id_auth.clone();
-            let host = request.host().map(|text| text.to_string()).unwrap_or_default();
-            let hint = request
-                .proposed_credential()
-                .map(|mut credential| credential.username().map(|text| text.to_string()).unwrap_or_default())
-                .unwrap_or_default();
-            let cached = {
-                let cache = state.passwords_cache.lock().unwrap();
-                let kept: Vec<search_core::passwords::Kept> =
-                    cache.iter().map(|(item, _)| item.clone()).collect();
-                search_core::passwords::pick(&kept, &host, &hint).map(|picked| {
-                    let secret = cache
-                        .iter()
-                        .find(|(item, _)| item == picked)
-                        .map(|(_, secret)| secret.clone())
-                        .unwrap_or_default();
-                    (picked.user.clone(), secret)
-                })
-            };
-            if let Some((user, secret)) = cached {
-                if !secret.is_empty() {
-                    let credential = webkit6::Credential::new(
-                        &user,
-                        &secret,
-                        webkit6::CredentialPersistence::None,
-                    );
-                    request.authenticate(Some(&credential));
-                    return true;
-                }
-            }
-            request.set_can_save_credentials(true);
-            let state_capture = state.clone();
-            let id_capture = id.clone();
-            request.connect_authenticated(move |request, credential| {
-                let mut credential = credential.clone();
-                let (user, password) = (
-                    credential.username().map(|text| text.to_string()),
-                    credential.password().map(|text| text.to_string()),
-                );
-                let (Some(user), Some(password)) = (user, password) else {
-                    return;
-                };
-                if password.is_empty() {
-                    return;
-                }
-                let private = {
-                    let tabs = state_capture.tabs.lock().unwrap();
-                    tabs.iter()
-                        .find(|tab| tab.id == id_capture)
-                        .map(|tab| tab.private)
-                        .unwrap_or(false)
-                };
-                if private {
-                    return;
-                }
-                let host = request.host().map(|text| text.to_string()).unwrap_or_default();
-                if host.is_empty() {
-                    return;
-                }
-                offer_save(
-                    &state_capture,
-                    &id_capture,
-                    SentSignIn {
-                        host: bare_host(&host),
-                        user,
-                        password,
-                        at_ms: now_ms(),
-                    },
-                );
-            });
-            warm_password_cache(&state_auth);
-            false
-        });
-    }
-
+    wire_web_menu(state, id.clone(), &web);
+    wire_web_requests(state, id.clone(), &web);
     let pane = gtk4::Paned::new(Orientation::Horizontal);
     pane.set_wide_handle(true);
     pane.set_start_child(Some(&web));
@@ -2283,6 +2308,7 @@ fn add_tab_pinned(
         sent: None,
         named: None,
         veil_sheet: None,
+        veil_sheet_split: None,
         url: url.to_string(),
         title: title.to_string(),
         session,
@@ -5733,7 +5759,7 @@ fn js_string(value: &webkit6::javascriptcore::Value, property: &str) -> String {
 
 /// A pick from the hide-element picker: hide the thing on this site,
 /// keep it hidden, and take it off the page in front of you now.
-fn veil_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value) {
+fn veil_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value, web: &WebView, partner: bool) {
     let trouble = js_string(value, "trouble");
     if !trouble.is_empty() {
         eprintln!("hide elements: {trouble}");
@@ -5757,7 +5783,12 @@ fn veil_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::V
         let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
-        (tab.url.clone(), tab.web.clone())
+        let pane_url = if partner {
+            tab.split_url.clone()
+        } else {
+            tab.url.clone()
+        };
+        (pane_url, web.clone())
     };
     {
         let mut tabs = state.tabs.lock().unwrap();
@@ -5943,18 +5974,35 @@ fn toggle_dusk_site(state: &Shared) {
 }
 
 fn apply_veil_sheet(state: &Shared, tab_id: &str, uri: &str) {
+    let web = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        tab.web.clone()
+    };
+    apply_veil_sheet_to(state, tab_id, uri, &web, false);
+}
+
+/// One pane's veil: swap its sheet for the rules of the site it
+/// is on, before the page draws.
+fn apply_veil_sheet_to(state: &Shared, tab_id: &str, uri: &str, web: &WebView, partner: bool) {
     let host = Curtain::host_of(uri);
     let css = state
         .curtain
         .lock()
         .unwrap()
         .css(host.as_deref(), None);
-    let (web, old_sheet) = {
+    let old_sheet = {
         let mut tabs = state.tabs.lock().unwrap();
         let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
         };
-        (tab.web.clone(), tab.veil_sheet.take())
+        if partner {
+            tab.veil_sheet_split.take()
+        } else {
+            tab.veil_sheet.take()
+        }
     };
     let Some(manager) = web.user_content_manager() else {
         return;
@@ -5973,13 +6021,18 @@ fn apply_veil_sheet(state: &Shared, tab_id: &str, uri: &str) {
         manager.add_style_sheet(&sheet);
         let mut tabs = state.tabs.lock().unwrap();
         if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-            tab.veil_sheet = Some(sheet);
+            if partner {
+                tab.veil_sheet_split = Some(sheet);
+            } else {
+                tab.veil_sheet = Some(sheet);
+            }
         }
     }
 }
 
-/// Point at a thing to hide it, or stop pointing. The picker script
-/// lives in the page from the start; only its pointing is toggled.
+/// Point at a thing to hide it, or stop pointing, in the
+/// front tab's focused pane. The picker script lives in the
+/// page from the start; only its pointing is toggled.
 fn toggle_picking(state: &Shared) {
     let Some(id) = current_tab_id(state) else {
         return;
@@ -5987,6 +6040,12 @@ fn toggle_picking(state: &Shared) {
     let Some(web) = current_web(state) else {
         return;
     };
+    toggle_picking_in(state, &id, &web);
+}
+
+/// The same, in a chosen pane (a split partner pointed at from
+/// its own context menu).
+fn toggle_picking_in(state: &Shared, id: &str, web: &WebView) {
     let picking = {
         let tabs = state.tabs.lock().unwrap();
         tabs.iter()
@@ -6012,17 +6071,22 @@ fn toggle_picking(state: &Shared) {
     }
 }
 
-/// Bring back the last thing hidden on this site.
+/// Bring back the last thing hidden on this site, in the
+/// focused pane.
 fn undo_veil(state: &Shared) {
     let Some(id) = current_tab_id(state) else {
         return;
     };
-    let url = {
+    let (url, partner, web) = {
         let tabs = state.tabs.lock().unwrap();
-        tabs.iter()
-            .find(|tab| tab.id == id)
-            .map(|tab| tab.url.clone())
-            .unwrap_or_default()
+        match tabs.iter().find(|tab| tab.id == id) {
+            Some(tab) => (
+                front_url(tab).to_string(),
+                tab.split_focus && tab.split_web.is_some(),
+                focused_web(tab),
+            ),
+            None => return,
+        }
     };
     let Some(host) = Curtain::host_of(&url) else {
         return;
@@ -6032,7 +6096,7 @@ fn undo_veil(state: &Shared) {
         curtain.save(&search_core::paths::hidden_file());
     }
     drop(curtain);
-    apply_veil_sheet(state, &id, &url);
+    apply_veil_sheet_to(state, &id, &url, &web, partner);
 }
 
 fn reopen_closed(state: &Shared) {
