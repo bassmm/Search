@@ -475,14 +475,21 @@ fn new_space(state: &Shared) {
     switch_space(state, &id);
 }
 
-/// Close a space and its tabs. Its site-data folder is left
-/// behind on disk, named by its id, like a closed tab's cache.
+/// Close a space and its tabs, and erase its site data
+/// with it, as on the Mac: a space signed in with the
+/// others (the first, on the shared store) has no store of
+/// its own to erase. Its downloads folder, if it chose one,
+/// is the user's own and stays.
 fn close_space(state: &Shared, space_id: &str) {
-    let (remaining_first, tab_ids) = {
+    let (remaining_first, tab_ids, owned_session) = {
         let mut spaces = state.spaces.lock().unwrap();
         if spaces.len() <= 1 || !spaces.iter().any(|space| space.id == space_id) {
             return;
         }
+        let owned_session = spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .and_then(|space| space.session.clone());
         spaces.retain(|space| space.id != space_id);
         let first = spaces[0].id.clone();
         let tabs = state.tabs.lock().unwrap();
@@ -491,15 +498,54 @@ fn close_space(state: &Shared, space_id: &str) {
             .filter(|tab| tab.space == space_id)
             .map(|tab| tab.id.clone())
             .collect();
-        (first, ids)
+        (first, ids, owned_session)
     };
     state.space_front.lock().unwrap().remove(space_id);
     switch_space(state, &remaining_first);
     for id in tab_ids {
         close_tab(state, &id);
     }
+    if let Some(session) = owned_session {
+        erase_space_store(&session, space_id);
+    }
     refresh_space_buttons(state);
     save_session(state);
+}
+
+/// Erase a closed space's site data through its manager,
+/// then its folder: the folder alone is not enough, as
+/// WebKit still holds the cache in memory and writes it
+/// back on the way out.
+fn erase_space_store(session: &NetworkSession, space_id: &str) {
+    let dir = search_core::paths::data_dir()
+        .join("spaces")
+        .join(space_id);
+    let Some(manager) = session.website_data_manager() else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    let manager_remove = manager.clone();
+    let dir_guard = gtk4::glib::thread_guard::ThreadGuard::new(dir);
+    manager.fetch(
+        webkit6::WebsiteDataTypes::ALL,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let Ok(records) = result else {
+                let _ = std::fs::remove_dir_all(dir_guard.get_ref());
+                return;
+            };
+            let refs: Vec<&webkit6::WebsiteData> = records.iter().collect();
+            manager_remove.remove(
+                webkit6::WebsiteDataTypes::ALL,
+                &refs,
+                None::<&gtk4::gio::Cancellable>,
+                move |_result| {
+                    let _ = std::fs::remove_dir_all(dir_guard.get_ref());
+                },
+            );
+        },
+    );
 }
 
 /// Set (or clear, with empty) a space's downloads folder.
@@ -2317,6 +2363,17 @@ fn add_tab_pinned(
                     static SPLITTING: AtomicBool = AtomicBool::new(false);
                     if !SPLITTING.swap(true, Ordering::Relaxed) {
                         toggle_split(&state, &id_load);
+                    }
+                }
+                if let Ok(space_id) = std::env::var("SEARCH_LINUX_CLOSE_SPACE") {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static CLOSING: AtomicBool = AtomicBool::new(false);
+                    if !CLOSING.swap(true, Ordering::Relaxed) {
+                        let state_close = state.clone();
+                        gtk4::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(1000),
+                            move || close_space(&state_close, &space_id),
+                        );
                     }
                 }
                 if std::env::var_os("SEARCH_LINUX_SLEEP_NOW").is_some() {
@@ -7370,6 +7427,22 @@ fn build_ui(app: &Application) {
             });
         }
         *state.spaces.lock().unwrap() = spaces;
+        // Sweep folders of spaces closed last time: WebKit
+        // writes a closed space's cache back on its way out,
+        // after the erase there, so what is left can only go
+        // now that its process is gone.
+        {
+            let known: Vec<String> = defs.iter().map(|def| def.id.clone()).collect();
+            let base = search_core::paths::data_dir().join("spaces");
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !known.contains(&name) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
         let first_id = defs[0].id.clone();
         let wanted = if saved.active_space.is_empty() {
             first_id.clone()
