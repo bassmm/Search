@@ -93,6 +93,10 @@ struct TabState {
     // The row's close button, hidden while pinned: a pin is put
     // down by closing, never closed outright (see close_tab).
     close: Button,
+    // A name given to the tab, shown instead of the page title.
+    name: String,
+    // The inline rename field, shown while renaming.
+    rename_entry: Entry,
     pinned: bool,
     private: bool,
     loaded: bool,
@@ -227,6 +231,7 @@ fn save_session(state: &Shared) {
             url: tab.url.clone(),
             title: tab.title.clone(),
             pinned: tab.pinned,
+            name: tab.name.clone(),
         });
     }
     let shape = search_core::session::Shape {
@@ -607,8 +612,10 @@ fn mark_text(title: &str, url: &str) -> String {
     "\u{2022}".to_string()
 }
 
-fn tab_display(title: &str, url: &str, private: bool) -> String {
-    let base = if !title.is_empty() {
+fn tab_display(title: &str, url: &str, private: bool, name: &str) -> String {
+    let base = if !name.is_empty() {
+        name.to_string()
+    } else if !title.is_empty() {
         title.to_string()
     } else if url.is_empty() || url == "about:blank" {
         "New Tab".to_string()
@@ -669,7 +676,7 @@ fn add_tab(
     private: bool,
     load_now: bool,
 ) -> String {
-    add_tab_pinned(state, url, title, private, load_now, false)
+    add_tab_pinned(state, url, title, private, load_now, false, "")
 }
 
 fn add_tab_pinned(
@@ -679,6 +686,7 @@ fn add_tab_pinned(
     private: bool,
     load_now: bool,
     pinned: bool,
+    name: &str,
 ) -> String {
     let id = format!("tab-{}", next_id());
     let (web, session) = if private {
@@ -746,7 +754,7 @@ fn add_tab_pinned(
 
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
-    let mark = Label::new(Some(&mark_text(title, url)));
+    let mark = Label::new(Some(&mark_text(if name.is_empty() { title } else { name }, url)));
     mark.add_css_class("search-tab-mark");
     mark.set_valign(gtk4::Align::Center);
     let mark_icon = gtk4::Image::new();
@@ -761,15 +769,42 @@ fn add_tab_pinned(
         mark_stack.set_visible_child_name("icon");
     }
     row_box.append(&mark_stack);
-    let label = Label::new(Some(&tab_display(title, url, private)));
+    let label = Label::new(Some(&tab_display(title, url, private, name)));
     label.add_css_class("search-tab-title");
     label.set_hexpand(true);
     label.set_xalign(0.0);
     label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let rename_entry = Entry::new();
+    rename_entry.add_css_class("search-tab-title");
+    rename_entry.set_hexpand(true);
+    rename_entry.set_visible(false);
+    {
+        let state_a = state.clone();
+        let id_a = id.clone();
+        rename_entry.connect_activate(move |_| commit_rename(&state_a, &id_a));
+        let state_b = state.clone();
+        let id_b = id.clone();
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_leave(move |_| commit_rename(&state_b, &id_b));
+        rename_entry.add_controller(focus);
+        let state_c = state.clone();
+        let id_c = id.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::Escape {
+                cancel_rename(&state_c, &id_c);
+                Propagation::Stop
+            } else {
+                Propagation::Proceed
+            }
+        });
+        rename_entry.add_controller(keys);
+    }
     let close = Button::from_icon_name("window-close-symbolic");
     close.add_css_class("search-tab-close");
     close.set_visible(!pinned);
     row_box.append(&label);
+    row_box.append(&rename_entry);
     row_box.append(&close);
     row.set_child(Some(&row_box));
     {
@@ -796,6 +831,49 @@ fn add_tab_pinned(
             tabmenu_action(&group, "duplicate", &state, &id_menu, &|state, id| {
                 duplicate_tab(state, id);
             });
+            tabmenu_action(&group, "rename", &state, &id_menu, &|state, id| {
+                begin_rename(state, id);
+            });
+            tabmenu_action(&group, "copy-address", &state, &id_menu, &|state, id| {
+                if let Some(tab) = state.tabs.lock().unwrap().iter().find(|tab| tab.id == id) {
+                    copy_text(&tab.url);
+                }
+            });
+            tabmenu_action(&group, "copy-markdown", &state, &id_menu, &|state, id| {
+                let markdown = {
+                    let tabs = state.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id)
+                        .map(|tab| {
+                            let shown = if !tab.name.is_empty() {
+                                tab.name.clone()
+                            } else if !tab.title.is_empty() {
+                                tab.title.clone()
+                            } else {
+                                tab.url.clone()
+                            };
+                            format!("[{}]({})", shown, tab.url)
+                        })
+                        .unwrap_or_default()
+                };
+                if !markdown.is_empty() {
+                    copy_text(&markdown);
+                }
+            });
+            tabmenu_action(&group, "paste-go", &state, &id_menu, &|state, id| {
+                paste_and_go_tab(state, id);
+            });
+            tabmenu_action(&group, "stop-sound", &state, &id_menu, &|state, id| {
+                if let Some(web) = tab_web(state, id) {
+                    web.evaluate_javascript(
+                        "document.querySelectorAll('video,audio').forEach(function(m){m.pause()})",
+                        None,
+                        None,
+                        None::<&gtk4::gio::Cancellable>,
+                        |_| {},
+                    );
+                }
+            });
             tabmenu_action(&group, "site-info", &state, &id_menu, &|state, id| {
                 show_site_card(state, id);
             });
@@ -819,7 +897,12 @@ fn add_tab_pinned(
             let mut items: Vec<(&str, &str)> = vec![
                 ("Reload Tab", "tabmenu.reload"),
                 ("Duplicate Tab", "tabmenu.duplicate"),
+                ("Rename Tab…", "tabmenu.rename"),
                 ("Site Information…", "tabmenu.site-info"),
+                ("Copy Address", "tabmenu.copy-address"),
+                ("Copy as Markdown Link", "tabmenu.copy-markdown"),
+                ("Paste and Go", "tabmenu.paste-go"),
+                ("Stop Sound in Tab", "tabmenu.stop-sound"),
             ];
             if !now_private {
                 items.push((if now_pinned { "Unpin Tab" } else { "Pin Tab" }, "tabmenu.pin-toggle"));
@@ -844,18 +927,23 @@ fn add_tab_pinned(
         let label_title = label.clone();
         web.connect_notify_local(Some("title"), move |web, _| {
             let title = web.title().unwrap_or_default().to_string();
-            let (url, private_tab) = {
+            let (url, private_tab, tab_name) = {
                 let tabs = state.tabs.lock().unwrap();
                 tabs.iter()
                     .find(|tab| tab.id == id_title)
-                    .map(|tab| (tab.url.clone(), tab.private))
+                    .map(|tab| (tab.url.clone(), tab.private, tab.name.clone()))
                     .unwrap_or_default()
             };
-            label_title.set_text(&tab_display(&title, &url, private_tab));
+            label_title.set_text(&tab_display(&title, &url, private_tab, &tab_name));
             {
                 let mut tabs = state.tabs.lock().unwrap();
                 if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_title) {
-                    tab.mark.set_text(&mark_text(&title, &tab.url));
+                    let shown = if tab.name.is_empty() {
+                        title.clone()
+                    } else {
+                        tab.name.clone()
+                    };
+                    tab.mark.set_text(&mark_text(&shown, &tab.url));
                     tab.title = title;
                 }
             }
@@ -904,9 +992,14 @@ fn add_tab_pinned(
                             tab.title = page_title.clone();
                         }
                         tab.loaded = true;
-                        tab.mark.set_text(&mark_text(&tab.title, &tab.url));
+                        let shown = if tab.name.is_empty() {
+                            tab.title.clone()
+                        } else {
+                            tab.name.clone()
+                        };
+                        tab.mark.set_text(&mark_text(&shown, &tab.url));
                         tab.label
-                            .set_text(&tab_display(&tab.title, &tab.url, tab.private));
+                            .set_text(&tab_display(&tab.title, &tab.url, tab.private, &tab.name));
                     }
                 }
                 let visible = stack.visible_child_name().map(|n| n.to_string());
@@ -936,6 +1029,27 @@ fn add_tab_pinned(
                 apply_dusk(&state, &id_load, &page_url);
                 maybe_fetch_favicon(&state, &id_load, &page_url);
                 settle_sign_in(&state, &id_load);
+                if let Ok(new_name) = std::env::var("SEARCH_LINUX_RENAME") {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static RENAMING: AtomicBool = AtomicBool::new(false);
+                    if !RENAMING.swap(true, Ordering::Relaxed) {
+                        begin_rename(&state, &id_load);
+                        {
+                            let tabs = state.tabs.lock().unwrap();
+                            if let Some(tab) =
+                                tabs.iter().find(|tab| tab.id == id_load)
+                            {
+                                tab.rename_entry.set_text(&new_name);
+                            }
+                        }
+                        let state_done = state.clone();
+                        let id_done = id_load.clone();
+                        gtk4::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(600),
+                            move || commit_rename(&state_done, &id_done),
+                        );
+                    }
+                }
                 if std::env::var_os("SEARCH_LINUX_SLEEP_NOW").is_some() {
                     use std::sync::atomic::{AtomicBool, Ordering};
                     static SLEEPING: AtomicBool = AtomicBool::new(false);
@@ -1305,6 +1419,8 @@ fn add_tab_pinned(
         mark_icon: mark_icon.clone(),
         mark_stack: mark_stack.clone(),
         close: close.clone(),
+        name: name.to_string(),
+        rename_entry: rename_entry.clone(),
         pinned,
         private,
         loaded: false,
@@ -1520,6 +1636,69 @@ fn sweep_sleep(state: &Shared) {
     }
 }
 
+/// Start renaming a tab in its row: the title label steps aside
+/// for a field holding its name (empty when it never had one,
+/// the page's title showing as the placeholder).
+fn begin_rename(state: &Shared, tab_id: &str) {
+    let mut tabs = state.tabs.lock().unwrap();
+    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+        return;
+    };
+    tab.rename_entry.set_text(&tab.name);
+    if tab.name.is_empty() {
+        tab.rename_entry.set_placeholder_text(Some(&tab.title));
+    }
+    tab.label.set_visible(false);
+    tab.rename_entry.set_visible(true);
+    tab.rename_entry.grab_focus();
+    tab.rename_entry.select_region(0, -1);
+}
+
+/// Finish a rename: what the field holds becomes the tab's name
+/// (empty clears it), and the row draws it again.
+fn commit_rename(state: &Shared, tab_id: &str) {
+    let (entry, label, mark) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if !gtk4::prelude::WidgetExt::is_visible(&tab.rename_entry) {
+            return;
+        }
+        (tab.rename_entry.clone(), tab.label.clone(), tab.mark.clone())
+    };
+    let new_name = entry.text().trim().to_string();
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.name = new_name;
+            let shown = if tab.name.is_empty() {
+                tab.title.clone()
+            } else {
+                tab.name.clone()
+            };
+            mark.set_text(&mark_text(&shown, &tab.url));
+            label.set_text(&tab_display(&tab.title, &tab.url, tab.private, &tab.name));
+        }
+    }
+    entry.set_visible(false);
+    label.set_visible(true);
+    save_session(state);
+}
+
+/// Abandon a rename: the field goes back to holding the name it
+/// started with, so the focus-leave commit that follows is a
+/// no-op, and the row draws the title again.
+fn cancel_rename(state: &Shared, tab_id: &str) {
+    let mut tabs = state.tabs.lock().unwrap();
+    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+        return;
+    };
+    tab.rename_entry.set_text(&tab.name.clone());
+    tab.rename_entry.set_visible(false);
+    tab.label.set_visible(true);
+}
+
 fn close_tab(state: &Shared, id: &str) {
     // A pinned tab is not closed outright: closing puts it down
     // as a loose tab. Only Unpin (or closing again) removes it.
@@ -1545,6 +1724,7 @@ fn close_tab(state: &Shared, id: &str) {
                 url: tab.url.clone(),
                 title: tab.title.clone(),
                 pinned: false,
+                name: tab.name.clone(),
             },
         );
         recent.truncate(search_core::session::RECENTLY_CLOSED_CAP);
@@ -3641,6 +3821,27 @@ fn open_import(state: &Shared) {
     window.present();
 }
 
+/// Paste and Go: whatever is on the clipboard, taken as an
+/// address (or words for the search engine), loaded in the tab.
+fn paste_and_go_tab(state: &Shared, tab_id: &str) {
+    let Some(display) = gtk4::gdk::Display::default() else {
+        return;
+    };
+    let clipboard = display.clipboard();
+    let state_paste = state.clone();
+    let tab_paste = tab_id.to_string();
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        if let Ok(Some(text)) = clipboard.read_text_future().await {
+            let template = state_paste.prefs.lock().unwrap().search_template();
+            let target =
+                search_core::address::normalize_with_engine(text.trim(), &template);
+            if let Some(web) = tab_web(&state_paste, &tab_paste) {
+                web.load_uri(&target);
+            }
+        }
+    });
+}
+
 fn copy_text(text: &str) {
     if let Some(display) = gtk4::gdk::Display::default() {
         display.clipboard().set_text(text);
@@ -4847,7 +5048,7 @@ fn reopen_closed(state: &Shared) {
         }
     };
     if let Some(entry) = entry {
-        add_tab(state, &entry.url, &entry.title, false, true);
+        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name);
         save_session(state);
     }
 }
@@ -5438,7 +5639,7 @@ fn build_ui(app: &Application) {
                 + saved.tabs[..active].iter().filter(|tab| !tab.pinned).count()
         };
         for entry in &ordered {
-            add_tab_pinned(&state, &entry.url, &entry.title, false, false, entry.pinned);
+            add_tab_pinned(&state, &entry.url, &entry.title, false, false, entry.pinned, &entry.name);
         }
         let active_id = state.tabs.lock().unwrap()[active].id.clone();
         select_tab(&state, &active_id);
