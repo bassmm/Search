@@ -18,6 +18,10 @@ pub struct Entry {
     /// Pinned tabs live at the head of the row, as on the Mac.
     #[serde(default)]
     pub pinned: bool,
+    /// A name given to the tab itself, shown instead of the
+    /// page's title, as on the Mac.
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,12 +126,14 @@ mod tests {
                 Entry {
                     url: "https://example.com/".into(),
                     title: "Example".into(),
+                    name: "Start page".into(),
                     pinned: false,
                 },
                 Entry {
                     url: "https://www.rust-lang.org/".into(),
                     title: String::new(),
                     pinned: true,
+                    name: String::new(),
                 },
             ],
             active: 1,
@@ -135,6 +141,7 @@ mod tests {
                 url: "https://closed.example/".into(),
                 title: "Closed".into(),
                 pinned: false,
+                name: String::new(),
             }],
         };
         write(&path, &shape);
@@ -161,6 +168,7 @@ mod tests {
                 url: format!("https://example.com/{i}"),
                 title: String::new(),
                 pinned: false,
+                name: String::new(),
             });
         }
         assert_eq!(shape.recently_closed.len(), RECENTLY_CLOSED_CAP);
@@ -174,6 +182,7 @@ mod tests {
             url: format!("https://{host}/"),
             title: String::new(),
             pinned,
+            name: String::new(),
         };
         let shape = Shape {
             tabs: vec![
@@ -200,6 +209,7 @@ mod tests {
                 url: "https://example.com/".into(),
                 title: String::new(),
                 pinned: false,
+                name: String::new(),
             }],
             active: 9,
             recently_closed: Vec::new(),
