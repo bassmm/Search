@@ -214,6 +214,7 @@ struct SpaceState {
     id: String,
     name: String,
     colour: i32,
+    strength: String,
     downloads: String,
     session: Option<NetworkSession>,
 }
@@ -266,21 +267,42 @@ fn current_web(state: &Shared) -> Option<WebView> {
         .map(focused_web)
 }
 
-/// The colour index the space on screen wears.
-fn current_space_colour(state: &Shared) -> i32 {
+/// The colour index and strength the space on screen wears.
+fn current_space_look(state: &Shared) -> (i32, String) {
     let id = current_space_id(state);
     let spaces = state.spaces.lock().unwrap();
-    spaces.iter().find(|space| space.id == id).map(|space| space.colour).unwrap_or(0)
+    spaces
+        .iter()
+        .find(|space| space.id == id)
+        .map(|space| (space.colour, space.strength.clone()))
+        .unwrap_or_default()
 }
 
 /// Wash the chrome with the current space's colour, reloading
 /// the stylesheet at the frame's current darkness.
 fn apply_space_wash(state: &Shared) {
     let dark = *state.dark_frame.lock().unwrap();
-    let colour = current_space_colour(state);
-    state
-        .css
-        .load_from_string(&search_core::design::stylesheet_with_wash(dark, colour));
+    let (colour, strength) = current_space_look(state);
+    state.css.load_from_string(&search_core::design::stylesheet_with_wash_strength(
+        dark,
+        colour,
+        &strength,
+    ));
+}
+
+/// Set a space's wash strength; the wash follows at once when
+/// it is the space on screen.
+fn set_space_strength(state: &Shared, space_id: &str, strength: &str) {
+    {
+        let mut spaces = state.spaces.lock().unwrap();
+        if let Some(space) = spaces.iter_mut().find(|space| space.id == space_id) {
+            space.strength = strength.to_string();
+        }
+    }
+    if current_space_id(state) == space_id {
+        apply_space_wash(state);
+    }
+    save_session(state);
 }
 
 /// Set a space's colour; the wash follows at once when it is
@@ -404,6 +426,7 @@ fn new_space(state: &Shared) {
         id: id.clone(),
         name,
         colour: 0,
+        strength: String::new(),
         downloads: String::new(),
         session: Some(session),
     });
@@ -633,6 +656,22 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
             );
         });
     }
+    // The wash strength, as on the Mac's space menu.
+    let strength_row = GtkBox::new(Orientation::Horizontal, 6);
+    strength_row.set_margin_top(8);
+    let strength_label = gtk4::Label::new(Some("Wash"));
+    strength_row.append(&strength_label);
+    for (value, name) in [("", "Subtle"), ("rich", "Rich"), ("vivid", "Vivid")] {
+        let state_button = (*state).clone();
+        let space_id = space_id.to_string();
+        let button = Button::with_label(name);
+        button.connect_clicked(move |_| {
+            set_space_strength(&state_button, &space_id, value);
+        });
+        strength_row.append(&button);
+    }
+    content.append(&strength_row);
+
     let new_button = Button::with_label("New Space");
     new_button.add_css_class("search-door");
     new_button.set_halign(gtk4::Align::Start);
@@ -712,6 +751,7 @@ fn save_session(state: &Shared) {
                 name: space.name.clone(),
                 colour: space.colour,
                 downloads: space.downloads.clone(),
+                strength: space.strength.clone(),
             })
             .collect()
     };
@@ -2727,9 +2767,11 @@ fn apply_look(state: &Shared, look: Look) {
             settings.set_gtk_application_prefer_dark_theme(dark);
         }
     }
-    state.css.load_from_string(&search_core::design::stylesheet_with_wash(
+    let (colour, strength) = current_space_look(state);
+    state.css.load_from_string(&search_core::design::stylesheet_with_wash_strength(
         dark,
-        current_space_colour(state),
+        colour,
+        &strength,
     ));
     *state.dark_frame.lock().unwrap() = dark;
     refresh_all_dusk(state);
@@ -6385,6 +6427,7 @@ fn build_ui(app: &Application) {
             id: search_core::session::FIRST_SPACE_ID.to_string(),
             name: "Personal".to_string(),
             colour: 0,
+            strength: String::new(),
             downloads: String::new(),
             session: None,
         }]),
@@ -6726,10 +6769,14 @@ fn build_ui(app: &Application) {
                 let mut cur = current.lock().unwrap();
                 if *cur != dark {
                     *cur = dark;
-                    provider.load_from_string(&search_core::design::stylesheet_with_wash(
-                        dark,
-                        current_space_colour(&state_notify),
-                    ));
+                    let (colour, strength) = current_space_look(&state_notify);
+                    provider.load_from_string(
+                        &search_core::design::stylesheet_with_wash_strength(
+                            dark,
+                            colour,
+                            &strength,
+                        ),
+                    );
                     *state_notify.dark_frame.lock().unwrap() = dark;
                     refresh_all_dusk(&state_notify);
                 }
@@ -6760,6 +6807,7 @@ fn build_ui(app: &Application) {
                 id: def.id.clone(),
                 name: def.name.clone(),
                 colour: def.colour,
+                strength: def.strength.clone(),
                 downloads: def.downloads.clone(),
                 session,
             });
