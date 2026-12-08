@@ -127,6 +127,12 @@ window on its own Wayland socket.
    the tab menu; `Ctrl+Shift+Tab` hands the address field to the
    other pane), kept across restarts. First cut: the partner
    pane has no forms watcher, veil, or context menu of its own.
+   And spaces (Settings › General, off unless asked for, as on
+   the Mac): separate sets of tabs with sign-ins of their own,
+   switched by the letter buttons above New Tab or `Ctrl+1` to
+   `Ctrl+9`. The first space keeps the store from before spaces,
+   so turning them on signs nobody out. No space colours or
+   per-space downloads folders yet.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
