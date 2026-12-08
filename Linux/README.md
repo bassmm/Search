@@ -140,8 +140,8 @@ window on its own Wayland socket.
    `Ctrl+9`. The first space keeps the store from before spaces,
    so turning them on signs nobody out. A space's colour (its
    menu's Colour row) washes the chrome at the Mac's Subtle
-   strength; Rich and Vivid strengths and per-space downloads
-   folders are not ported yet.
+   strength; Rich and Vivid strengths are not ported yet. Each
+   space can also keep downloads in a folder of its own.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
