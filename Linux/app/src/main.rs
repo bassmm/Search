@@ -97,6 +97,8 @@ struct TabState {
     private: bool,
     loaded: bool,
     reading: bool,
+    // Dusk's filter page is on this tab's document right now.
+    dusk_darkened: bool,
     picking: bool,
     // The last load failed on its certificate, so the lock shows
     // the site as not secure.
@@ -158,6 +160,13 @@ struct State {
     bookmarks_bar: GtkBox,
     panels: Mutex<Panels>,
     curtain: Mutex<Curtain>,
+    // Whether the frame is dark right now, for Dusk's sake: pages
+    // darken only while it is.
+    dark_frame: Mutex<bool>,
+    // What each site measured this run (true, measured light).
+    // Never written down, so the list cannot outlive History's
+    // Clear, as on the Mac.
+    dusk_seen: Mutex<std::collections::HashMap<String, bool>>,
     session_path: PathBuf,
     history_path: PathBuf,
     bookmarks_path: PathBuf,
@@ -849,6 +858,7 @@ fn add_tab_pinned(
                     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_load) {
                         tab.reading = false;
                         tab.tls_bad = false;
+                        tab.dusk_darkened = false;
                     }
                 }
                 let started_uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
@@ -878,8 +888,16 @@ fn add_tab_pinned(
                 }
                 record_history(&state, &id_load);
                 save_session(&state);
+                apply_dusk(&state, &id_load, &page_url);
                 maybe_fetch_favicon(&state, &id_load, &page_url);
                 settle_sign_in(&state, &id_load);
+                if std::env::var_os("SEARCH_LINUX_CLEAR_DATA").is_some() {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static CLEARED: AtomicBool = AtomicBool::new(false);
+                    if !CLEARED.swap(true, Ordering::Relaxed) {
+                        clear_site_data(&state);
+                    }
+                }
                 if let Ok(pair) = std::env::var("SEARCH_LINUX_TEST_PASSWORD") {
                     use std::sync::atomic::{AtomicBool, Ordering};
                     static SEEDED: AtomicBool = AtomicBool::new(false);
@@ -1236,6 +1254,7 @@ fn add_tab_pinned(
         private,
         loaded: false,
         reading: false,
+        dusk_darkened: false,
         picking: false,
         tls_bad: false,
         sent: None,
@@ -1402,6 +1421,8 @@ fn apply_look(state: &Shared, look: Look) {
     state
         .css
         .load_from_string(&search_core::design::stylesheet(dark));
+    *state.dark_frame.lock().unwrap() = dark;
+    refresh_all_dusk(state);
 }
 
 fn set_blocker_enabled(state: &Shared, enabled: bool) {
@@ -1532,6 +1553,35 @@ fn open_settings(state: &Shared) {
     segments.append(&dark_b);
     segments.append(&system_b);
     card.append(&segments);
+    let dusk_row = GtkBox::new(Orientation::Horizontal, 8);
+    dusk_row.set_margin_top(10);
+    let dusk_label = Label::new(Some("Darken pages that stay light"));
+    dusk_label.set_hexpand(true);
+    dusk_label.set_xalign(0.0);
+    let dusk_switch = gtk4::Switch::new();
+    dusk_switch.set_active(state.prefs.lock().unwrap().dusk);
+    dusk_row.append(&dusk_label);
+    dusk_row.append(&dusk_switch);
+    card.append(&dusk_row);
+    let dusk_note = Label::new(Some(
+        "Pages with no dark look of their own are darkened too, while Search is dark. Ctrl+Shift+D for the site you're on.",
+    ));
+    dusk_note.add_css_class("search-settings-caption");
+    dusk_note.set_xalign(0.0);
+    dusk_note.set_wrap(true);
+    card.append(&dusk_note);
+    {
+        let state = state.clone();
+        dusk_switch.connect_state_set(move |_, on| {
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                prefs.dusk = on;
+                prefs.save(&state.prefs_path);
+            }
+            refresh_all_dusk(&state);
+            Propagation::Proceed
+        });
+    }
     appearance.append(&card);
     stack.add_named(&appearance, Some("appearance"));
     for (button, look) in [
@@ -1689,6 +1739,34 @@ fn open_settings(state: &Shared) {
         passwords_button.connect_clicked(move |_| open_passwords(&state));
     }
     card.append(&passwords_button);
+    let clear_button = Button::with_label("Clear cookies and site data…");
+    clear_button.add_css_class("search-door");
+    clear_button.set_halign(gtk4::Align::Start);
+    clear_button.set_margin_top(4);
+    clear_button.set_tooltip_text(Some("Sign out of everything, as the Mac's Clear Browsing Data does"));
+    {
+        let state = state.clone();
+        clear_button.connect_clicked(move |_| {
+            let dialog = gtk4::AlertDialog::builder().build();
+            dialog.set_message("Clear cookies and site data?");
+            dialog.set_detail("This signs you out of everything: cookies, caches and stored site data are removed. This can't be undone.");
+            dialog.set_buttons(&["Cancel", "Clear"]);
+            dialog.set_cancel_button(0);
+            dialog.set_default_button(0);
+            let state_clear = state.clone();
+            let parent = state.window.clone();
+            dialog.choose(
+                Some(&parent),
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    if result == Ok(1) {
+                        clear_site_data(&state_clear);
+                    }
+                },
+            );
+        });
+    }
+    card.append(&clear_button);
     privacy.append(&card);
     stack.add_named(&privacy, Some("privacy"));
     {
@@ -3944,6 +4022,64 @@ fn build_card(state: &Shared, tab_id: &str, page: CardPage) -> GtkBox {
                     content.append(&row);
                 }
             }
+            {
+                let dusk_on = state.prefs.lock().unwrap().dusk;
+                let frame_dark = *state.dark_frame.lock().unwrap();
+                if dusk_on && frame_dark && host.is_some() {
+                    let darkened = {
+                        let tabs = state.tabs.lock().unwrap();
+                        tabs.iter()
+                            .find(|tab| tab.id == tab_id)
+                            .map(|tab| tab.dusk_darkened)
+                            .unwrap_or(false)
+                    };
+                    let (row, switch, _hint) = card_switch_row("Darken This Site", darkened);
+                    let state_dusk = state.clone();
+                    let id_dusk = tab_id.to_string();
+                    let url_dusk = url.clone();
+                    switch.connect_active_notify(move |switch| {
+                        let on = switch.is_active();
+                        if let Some(dusk_host) = Curtain::host_of(&url_dusk) {
+                            let is_private = {
+                                let tabs = state_dusk.tabs.lock().unwrap();
+                                tabs.iter()
+                                    .find(|tab| tab.id == id_dusk)
+                                    .map(|tab| tab.private)
+                                    .unwrap_or(false)
+                            };
+                            if !is_private {
+                                let measured_light = state_dusk
+                                    .dusk_seen
+                                    .lock()
+                                    .unwrap()
+                                    .get(&dusk_host)
+                                    .copied()
+                                    .unwrap_or(true);
+                                let mut prefs = state_dusk.prefs.lock().unwrap();
+                                prefs.set_dusk_choice(&dusk_host, on, measured_light);
+                                prefs.save(&state_dusk.prefs_path);
+                            }
+                        }
+                        dusk_set(&state_dusk, &id_dusk, on);
+                    });
+                    content.append(&row);
+                }
+            }
+            if !private && host.is_some() {
+                if let Some(awake_host) = Curtain::host_of(&url) {
+                    let kept = state.prefs.lock().unwrap().awake_kept(&awake_host);
+                    let (row, switch, _hint) = card_switch_row("Keep This Site Awake", kept);
+                    let state_awake = state.clone();
+                    let host_awake = awake_host.clone();
+                    switch.connect_active_notify(move |switch| {
+                        let on = switch.is_active();
+                        let mut prefs = state_awake.prefs.lock().unwrap();
+                        prefs.set_awake(&host_awake, on);
+                        prefs.save(&state_awake.prefs_path);
+                    });
+                    content.append(&row);
+                }
+            }
             if origin.is_some() && host.is_some() {
                 let state_perm = state.clone();
                 let id_perm = tab_id.to_string();
@@ -4189,6 +4325,162 @@ fn veil_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::V
 /// Put this site's hidden things back on the page, before it draws:
 /// the stylesheet swaps at load start, so there is no flash of the
 /// thing being hidden again.
+/// Put Dusk's filter page on a tab, or take it off, and remember
+/// which state the document is in.
+fn dusk_set(state: &Shared, tab_id: &str, darkened: bool) {
+    let Some(web) = tab_web(state, tab_id) else {
+        return;
+    };
+    let script = if darkened {
+        search_core::dusk::APPLY_JS
+    } else {
+        search_core::dusk::REMOVE_JS
+    };
+    web.evaluate_javascript(script, None, None, None::<&gtk4::gio::Cancellable>, |_| {});
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.dusk_darkened = darkened;
+    }
+}
+
+/// Settle one loaded page against Dusk: darken it, leave it, or
+/// measure it first and then do whichever the measuring says.
+fn apply_dusk(state: &Shared, tab_id: &str, url: &str) {
+    let Some(host) = Curtain::host_of(url) else {
+        return;
+    };
+    let (on, chosen, seen) = {
+        let prefs = state.prefs.lock().unwrap();
+        let seen = state.dusk_seen.lock().unwrap().get(&host).copied();
+        (prefs.dusk, prefs.dusk_override(&host), seen)
+    };
+    let frame_dark = *state.dark_frame.lock().unwrap();
+    match search_core::dusk::decide(on, frame_dark, chosen, seen) {
+        search_core::dusk::Action::Darken => dusk_set(state, tab_id, true),
+        search_core::dusk::Action::Leave => dusk_set(state, tab_id, false),
+        search_core::dusk::Action::Measure => {
+            let Some(web) = tab_web(state, tab_id) else {
+                return;
+            };
+            let state_measure = state.clone();
+            let tab_measure = tab_id.to_string();
+            let host_measure = host.clone();
+            web.evaluate_javascript(
+                search_core::dusk::MEASURE_JS,
+                None,
+                None,
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    let measured_light =
+                        result.map(|value| value.to_string() == "light").unwrap_or(false);
+                    state_measure
+                        .dusk_seen
+                        .lock()
+                        .unwrap()
+                        .insert(host_measure, measured_light);
+                    let darkened = search_core::dusk::decide(
+                        true,
+                        *state_measure.dark_frame.lock().unwrap(),
+                        None,
+                        Some(measured_light),
+                    ) == search_core::dusk::Action::Darken;
+                    dusk_set(&state_measure, &tab_measure, darkened);
+                },
+            );
+        }
+    }
+}
+
+/// Re-settle every open page, for the frame going dark or light
+/// and for Dusk itself being switched.
+fn refresh_all_dusk(state: &Shared) {
+    let pages: Vec<(String, String)> = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().map(|tab| (tab.id.clone(), tab.url.clone())).collect()
+    };
+    for (id, url) in pages {
+        apply_dusk(state, &id, &url);
+    }
+}
+
+/// Cookies, caches, local storage — everything a site left
+/// behind, as the Mac's clearSites does. The safe binding's
+/// manual half wraps the C fetch and remove. The front page
+/// reloads once done, signed out of everything.
+fn clear_site_data(state: &Shared) {
+    let Some(manager) = current_web(state)
+        .and_then(|web| web.network_session())
+        .and_then(|session| session.website_data_manager())
+    else {
+        return;
+    };
+    // The binding wants Send callbacks; the app state is not
+    // one, so it rides in a thread guard — the finishes arrive
+    // on this same main loop, where the guard lets it be read.
+    // (The one-call clear with no timespan limit took the cookies
+    // but left local storage behind, so: fetch every record,
+    // then remove exactly those.)
+    let guarded = gtk4::glib::thread_guard::ThreadGuard::new(state.clone());
+    let manager_remove = manager.clone();
+    manager.fetch(
+        webkit6::WebsiteDataTypes::ALL,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let Ok(records) = result else {
+                return;
+            };
+            let refs: Vec<&webkit6::WebsiteData> = records.iter().collect();
+            manager_remove.remove(
+                webkit6::WebsiteDataTypes::ALL,
+                &refs,
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    if result.is_ok() {
+                        if let Some(web) = current_web(guarded.get_ref()) {
+                            web.reload();
+                        }
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// Ctrl+Shift+D: darken this site, or let it go, against what it
+/// measured — kept only when it goes against the measuring.
+fn toggle_dusk_site(state: &Shared) {
+    let Some(id) = current_tab_id(state) else {
+        return;
+    };
+    let (url, darkened) = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| (tab.url.clone(), tab.dusk_darkened))
+            .unwrap_or_default()
+    };
+    let Some(host) = Curtain::host_of(&url) else {
+        return;
+    };
+    if !state.prefs.lock().unwrap().dusk || !*state.dark_frame.lock().unwrap() {
+        return;
+    }
+    let measured_light = state
+        .dusk_seen
+        .lock()
+        .unwrap()
+        .get(&host)
+        .copied()
+        .unwrap_or(true);
+    let now = !darkened;
+    {
+        let mut prefs = state.prefs.lock().unwrap();
+        prefs.set_dusk_choice(&host, now, measured_light);
+        prefs.save(&state.prefs_path);
+    }
+    dusk_set(state, &id, now);
+}
+
 fn apply_veil_sheet(state: &Shared, tab_id: &str, uri: &str) {
     let host = Curtain::host_of(uri);
     let css = state
@@ -4549,6 +4841,8 @@ fn build_ui(app: &Application) {
         bookmarks_bar,
         panels: Mutex::new(Panels::default()),
         curtain: Mutex::new(Curtain::load(&search_core::paths::hidden_file())),
+        dark_frame: Mutex::new(initial_dark),
+        dusk_seen: Mutex::new(std::collections::HashMap::new()),
         session_path: search_core::paths::session_file(),
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
@@ -4756,6 +5050,10 @@ fn build_ui(app: &Application) {
                 toggle_reader(&state);
                 return Propagation::Stop;
             }
+            if key == Key::D && modifiers.contains(ModifierType::SHIFT_MASK) {
+                toggle_dusk_site(&state);
+                return Propagation::Stop;
+            }
             if key == Key::H && modifiers.contains(ModifierType::SHIFT_MASK) {
                 toggle_picking(&state);
                 return Propagation::Stop;
@@ -4842,6 +5140,8 @@ fn build_ui(app: &Application) {
                 if *cur != dark {
                     *cur = dark;
                     provider.load_from_string(&search_core::design::stylesheet(dark));
+                    *state_notify.dark_frame.lock().unwrap() = dark;
+                    refresh_all_dusk(&state_notify);
                 }
             },
         );
