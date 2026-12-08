@@ -211,6 +211,7 @@ type Shared = Arc<State>;
 struct SpaceState {
     id: String,
     name: String,
+    colour: i32,
     session: Option<NetworkSession>,
 }
 
@@ -260,6 +261,38 @@ fn current_web(state: &Shared) -> Option<WebView> {
         .iter()
         .find(|tab| tab.id == visible)
         .map(focused_web)
+}
+
+/// The colour index the space on screen wears.
+fn current_space_colour(state: &Shared) -> i32 {
+    let id = current_space_id(state);
+    let spaces = state.spaces.lock().unwrap();
+    spaces.iter().find(|space| space.id == id).map(|space| space.colour).unwrap_or(0)
+}
+
+/// Wash the chrome with the current space's colour, reloading
+/// the stylesheet at the frame's current darkness.
+fn apply_space_wash(state: &Shared) {
+    let dark = *state.dark_frame.lock().unwrap();
+    let colour = current_space_colour(state);
+    state
+        .css
+        .load_from_string(&search_core::design::stylesheet_with_wash(dark, colour));
+}
+
+/// Set a space's colour; the wash follows at once when it is
+/// the space on screen.
+fn set_space_colour(state: &Shared, space_id: &str, colour: i32) {
+    {
+        let mut spaces = state.spaces.lock().unwrap();
+        if let Some(space) = spaces.iter_mut().find(|space| space.id == space_id) {
+            space.colour = colour;
+        }
+    }
+    if current_space_id(state) == space_id {
+        apply_space_wash(state);
+    }
+    save_session(state);
 }
 
 /// The space on screen's id.
@@ -345,6 +378,7 @@ fn switch_space(state: &Shared, space_id: &str) {
             add_tab(state, "about:blank", "", false, true);
         }
     }
+    apply_space_wash(state);
     save_session(state);
 }
 
@@ -366,6 +400,7 @@ fn new_space(state: &Shared) {
     state.spaces.lock().unwrap().push(SpaceState {
         id: id.clone(),
         name,
+        colour: 0,
         session: Some(session),
     });
     switch_space(state, &id);
@@ -488,6 +523,35 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     rename_row.append(&rename_entry);
     rename_row.append(&rename_button);
     content.append(&rename_row);
+    let colour_caption = Label::new(Some("Colour"));
+    colour_caption.add_css_class("search-settings-caption");
+    colour_caption.set_xalign(0.0);
+    content.append(&colour_caption);
+    let colour_row = GtkBox::new(Orientation::Horizontal, 4);
+    let colour_now = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .map(|space| space.colour)
+            .unwrap_or(0)
+    };
+    for (index, colour_name) in search_core::design::SPACE_COLOUR_NAMES.iter().enumerate() {
+        let colour_button = Button::with_label(colour_name);
+        colour_button.add_css_class("search-door");
+        if index as i32 == colour_now {
+            colour_button.add_css_class("search-space-current");
+        }
+        let state_colour = state.clone();
+        let id_colour = space_id.to_string();
+        let popover_colour = popover.clone();
+        colour_button.connect_clicked(move |_| {
+            set_space_colour(&state_colour, &id_colour, index as i32);
+            popover_colour.popdown();
+        });
+        colour_row.append(&colour_button);
+    }
+    content.append(&colour_row);
     let new_button = Button::with_label("New Space");
     new_button.add_css_class("search-door");
     new_button.set_halign(gtk4::Align::Start);
@@ -565,6 +629,7 @@ fn save_session(state: &Shared) {
             .map(|space| search_core::session::SpaceDef {
                 id: space.id.clone(),
                 name: space.name.clone(),
+                colour: space.colour,
             })
             .collect()
     };
@@ -2528,9 +2593,10 @@ fn apply_look(state: &Shared, look: Look) {
             settings.set_gtk_application_prefer_dark_theme(dark);
         }
     }
-    state
-        .css
-        .load_from_string(&search_core::design::stylesheet(dark));
+    state.css.load_from_string(&search_core::design::stylesheet_with_wash(
+        dark,
+        current_space_colour(state),
+    ));
     *state.dark_frame.lock().unwrap() = dark;
     refresh_all_dusk(state);
 }
@@ -6095,6 +6161,7 @@ fn build_ui(app: &Application) {
         spaces: Mutex::new(vec![SpaceState {
             id: search_core::session::FIRST_SPACE_ID.to_string(),
             name: "Personal".to_string(),
+            colour: 0,
             session: None,
         }]),
         current_space: Mutex::new(search_core::session::FIRST_SPACE_ID.to_string()),
@@ -6434,7 +6501,10 @@ fn build_ui(app: &Application) {
                 let mut cur = current.lock().unwrap();
                 if *cur != dark {
                     *cur = dark;
-                    provider.load_from_string(&search_core::design::stylesheet(dark));
+                    provider.load_from_string(&search_core::design::stylesheet_with_wash(
+                        dark,
+                        current_space_colour(&state_notify),
+                    ));
                     *state_notify.dark_frame.lock().unwrap() = dark;
                     refresh_all_dusk(&state_notify);
                 }
@@ -6464,6 +6534,7 @@ fn build_ui(app: &Application) {
             spaces.push(SpaceState {
                 id: def.id.clone(),
                 name: def.name.clone(),
+                colour: def.colour,
                 session,
             });
         }
@@ -6549,6 +6620,7 @@ fn build_ui(app: &Application) {
         add_tab(&state, &home_url(), "", false, true);
     }
     refresh_space_buttons(&state);
+    apply_space_wash(&state);
     window.present();
     // Screenshot runs open Settings on the front window.
     if std::env::var_os("SEARCH_LINUX_OPEN_SETTINGS").is_some() {

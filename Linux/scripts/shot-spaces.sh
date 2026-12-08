@@ -12,7 +12,7 @@ cat >"$DATA_DIR/session.json" <<'JSON'
 ],"active":1,"recently_closed":[],
  "spaces":[
   {"id":"00000000-0000-0000-0000-000000000001","name":"Personal"},
-  {"id":"work","name":"Work"}
+  {"id":"work","name":"Work","colour":1}
  ],"active_space":"work"}
 JSON
 Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
@@ -29,4 +29,6 @@ kill $APP_PID 2>/dev/null || true
 sleep 1
 echo "--- session after run ---"
 cat "$DATA_DIR/session.json" 2>/dev/null || true
+echo "sidebar pixel (washed frame, expect near #e7ecf4):"
+env -u WAYLAND_DISPLAY DISPLAY=:99 convert shot-spaces.png -format "%[pixel:p{100,400}]\n" info: 2>/dev/null || true
 echo "Wrote shot-spaces.png"
