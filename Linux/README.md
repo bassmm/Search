@@ -123,8 +123,11 @@ window on its own Wayland socket.
    at the head of the sidebar (Pin Tab in the tab menu; closing a
    pin unpins it), Dusk (pages that stay light are darkened while
    Search is dark, measured per site and switched per site with
-   `Ctrl+Shift+D`), Clear cookies and site data in Settings ›
-   Privacy, and tab sleeping: tabs left alone past the chosen
+   `Ctrl+Shift+D`, paused everywhere with `Ctrl+Alt+Shift+D`;
+   the darkening is the Mac's filter mode, since the colour
+   twins ratchet too dark under WebKitGTK), Clear cookies and
+   site data in Settings › Privacy, and tab sleeping: tabs left
+   alone past the chosen
    wait (Settings › General) give their page back and wake where
    they were when next shown — the on-screen tab, pins, readers,
    loading or sounding pages, active downloads, typed input, and
@@ -160,3 +163,7 @@ window on its own Wayland socket.
   interim answer for development tools. Passwords live in the
   desktop's Secret Service rather than iCloud Keychain, so there
   is no sync between machines.
+- Dusk darkens the top frame only: telling a framed page runs
+  through an in-frame evaluate WebKitGTK does not offer, so a
+  framed page stays as its site made it while the page around
+  it darkens.

@@ -6,13 +6,19 @@
 //!
 //! The page script is the Mac's own, extracted by
 //! `scripts/extract-js.py` with the colour engine in the slot
-//! where `Dusk.page` puts it: each of a page's own rules that
-//! sets a colour gets a dark twin, written in relative colour
-//! syntax the browser does arithmetic with, and pictures are
-//! never touched. While the twins are made — or on a WebKit
-//! without relative colours — the page is turned over with a CSS
-//! filter on its root and the pictures on it are turned back,
-//! exactly as on the Mac.
+//! where `Dusk.page` puts it. Linux sends it in the Mac's
+//! "filter" mode: the page is turned over with a CSS filter
+//! on its root, the pictures on it turned back, dark parts
+//! and photos over it kept as the site made them, and the
+//! page measured in its own colours with the filter set
+//! aside. The Mac's preferred mode instead gives each rule
+//! that sets a colour a dark twin in relative colour syntax;
+//! here the engine's repeated passes re-read their own twins
+//! under WebKitGTK and ratchet colours darker with every
+//! pass (measured live: a white ground at lightness 0.07
+//! where its curve means 0.2), so the twins stay in the
+//! script but the filter does the darkening, as on a Mac
+//! whose WebKit cannot do relative colours.
 //!
 //! Whether a site needs it is measured, never read off what the
 //! site says: the page's colours are sampled, and a site already
@@ -21,17 +27,6 @@
 //! list would be a list of every site visited, outside History
 //! and its Clear.
 
-/// Sample the page's own background and say which side of the
-/// middle its luminance falls on: `"light"` or `"dark"`. Body
-/// first, then the root element when the body's is transparent.
-pub const MEASURE_JS: &str = "(function(){function lum(c){var a=(''+c).match(/[0-9.]+/g);if(!a||a.length<3)return null;if(a.length>3&&+a[3]===0)return null;function f(i){var x=+a[i]/255;return x<=0.03928?x/12.92:Math.pow((x+0.055)/1.055,2.4)}return 0.2126*f(0)+0.7152*f(1)+0.0722*f(2)}function bg(el){return el?getComputedStyle(el).backgroundColor:''}var L=lum(bg(document.body));if(L===null)L=lum(bg(document.documentElement));if(L===null)return 'light';return L<0.5?'dark':'light'})()";
-
-/// Turn the page over: invert the root, and turn the pictures
-/// back. Idempotent — one style element, replaced each time.
-pub const APPLY_JS: &str = "(function(){var s=document.getElementById('office-dusk');if(!s){s=document.createElement('style');s.id='office-dusk';(document.head||document.documentElement).appendChild(s)}s.textContent='html{filter:invert(1) hue-rotate(180deg)}img,video,canvas,picture,svg,iframe{filter:invert(1) hue-rotate(180deg)}'})()";
-
-/// Let the page go, back to its own colours.
-pub const REMOVE_JS: &str = "(function(){var s=document.getElementById('office-dusk');if(s)s.remove()})()";
 
 /// The Mac's page script (`Dusk.script`), with the colour
 /// engine (`DuskColours.engine`) where its slot sits: one
@@ -57,11 +52,19 @@ fn whole_script() -> &'static str {
 /// never the list of sites switched or measured, as on the
 /// Mac. `known_dark` is what the site measured — true, dark
 /// by itself; false, light; none, not measured yet.
+///
+/// The mode is "filter", the Mac's own fallback for a WebKit
+/// that cannot do the twins justice: measured live here, the
+/// colour engine's repeated passes re-read their own twins
+/// and ratchet every colour darker (a white ground lands at
+/// lightness 0.07, not the 0.2 its curve means), so Linux
+/// darkens with the filter and the pictures turned back,
+/// exactly as a Mac before relative colours.
 pub fn config_json(host: &str, choice: Option<bool>, known_dark: Option<bool>) -> String {
     serde_json::json!({
         "on": true,
         "host": host,
-        "mode": "colours",
+        "mode": "filter",
         "choice": choice,
         "known": known_dark,
     })
@@ -182,15 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn scripts_measure_apply_and_let_go() {
-        assert!(MEASURE_JS.contains("document.body"));
-        assert!(MEASURE_JS.contains("'light'"));
-        assert!(APPLY_JS.contains("office-dusk"));
-        assert!(APPLY_JS.contains("invert(1) hue-rotate(180deg)"));
-        assert!(REMOVE_JS.contains("office-dusk"));
-    }
-
-    #[test]
     fn page_script_carries_the_engine_in_its_slot() {
         assert!(PAGE_SCRIPT.contains(COLOURS_SLOT));
         let script = page_script(&config_json("example.com", None, Some(false)));
@@ -214,7 +208,7 @@ mod tests {
             serde_json::from_str(&config_json("example.com", Some(true), None)).unwrap();
         assert_eq!(value["on"], true);
         assert_eq!(value["host"], "example.com");
-        assert_eq!(value["mode"], "colours");
+        assert_eq!(value["mode"], "filter");
         assert_eq!(value["choice"], true);
         assert_eq!(value["known"], serde_json::Value::Null);
         assert_eq!(update_script(None), LET_GO);

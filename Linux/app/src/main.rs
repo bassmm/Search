@@ -113,8 +113,14 @@ struct TabState {
     private: bool,
     loaded: bool,
     reading: bool,
-    // Dusk's filter page is on this tab's document right now.
+    // Dusk has this tab's document darkened right now.
     dusk_darkened: bool,
+    // What this tab's page measured, true dark by itself:
+    // Ctrl+Shift+D chooses against it, as on the Mac.
+    dusk_native: Option<bool>,
+    // The document-start Dusk script installed for this
+    // tab's next page, kept to take it off again.
+    dusk_script: Option<UserScript>,
     // When the tab was last looked at, for putting it to sleep.
     touched_ms: u64,
     // Put to sleep: the page is let go (about:blank), the title
@@ -201,6 +207,9 @@ struct State {
     // Never written down, so the list cannot outlive History's
     // Clear, as on the Mac.
     dusk_seen: Mutex<std::collections::HashMap<String, bool>>,
+    // Dusk paused everywhere for now (Ctrl+Alt+Shift+D):
+    // forgotten when Search quits, as on the Mac.
+    dusk_paused: Mutex<bool>,
     session_path: PathBuf,
     history_path: PathBuf,
     bookmarks_path: PathBuf,
@@ -1360,7 +1369,7 @@ fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
                     update_lock_icon(&state_w);
                 }
                 save_session(&state_w);
-                apply_dusk(&state_w, &id_w, &page_url);
+                settle_dusk_web(&state_w, &id_w, web, &page_url);
                 maybe_fetch_favicon(&state_w, &id_w, &page_url);
             }
             _ => {}
@@ -1620,6 +1629,17 @@ fn register_tab_handlers(state: &Shared, id: String, web: &WebView, partner: boo
         let id_fav = id.clone();
         manager.connect_script_message_received(Some("officeFavicon"), move |_, value| {
             favicon_message(&state_fav, &id_fav, value);
+        });
+    }
+    // Dusk's page script reporting what it measured and
+    // whether it darkened, as the Mac's DuskRelay receives.
+    if let Some(manager) = web.user_content_manager() {
+        manager.register_script_message_handler("officeDusk", None);
+        let state_dusk = state.clone();
+        let id_dusk = id.clone();
+        let web_dusk = web.clone();
+        manager.connect_script_message_received(Some("officeDusk"), move |_, value| {
+            dusk_message(&state_dusk, &id_dusk, value, &web_dusk, partner);
         });
     }
 }
@@ -2182,9 +2202,11 @@ fn add_tab_pinned(
                         tab.reading = false;
                         tab.tls_bad = false;
                         tab.dusk_darkened = false;
+                        tab.dusk_native = None;
                     }
                 }
                 let started_uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+                install_dusk_script(&state, &id_load, web, &started_uri);
                 apply_veil_sheet(&state, &id_load, &started_uri);
                 apply_site_settings(&state, &id_load, &started_uri);
             } else if event == webkit6::LoadEvent::Finished {
@@ -2252,7 +2274,7 @@ fn add_tab_pinned(
                         |_| {},
                     );
                 }
-                apply_dusk(&state, &id_load, &page_url);
+                settle_dusk_web(&state, &id_load, web, &page_url);
                 maybe_fetch_favicon(&state, &id_load, &page_url);
                 settle_sign_in(&state, &id_load);
                 if let Ok(new_name) = std::env::var("SEARCH_LINUX_RENAME") {
@@ -2411,6 +2433,8 @@ fn add_tab_pinned(
         loaded: false,
         reading: false,
         dusk_darkened: false,
+        dusk_native: None,
+        dusk_script: None,
         touched_ms: now_ms(),
         asleep: false,
         sleep_scroll: None,
@@ -5616,7 +5640,8 @@ fn build_card(state: &Shared, tab_id: &str, page: CardPage) -> GtkBox {
                 }
             }
             {
-                let dusk_on = state.prefs.lock().unwrap().dusk;
+                let dusk_on = state.prefs.lock().unwrap().dusk
+                    && !*state.dusk_paused.lock().unwrap();
                 let frame_dark = *state.dark_frame.lock().unwrap();
                 if dusk_on && frame_dark && host.is_some() {
                     let darkened = {
@@ -5633,27 +5658,49 @@ fn build_card(state: &Shared, tab_id: &str, page: CardPage) -> GtkBox {
                     switch.connect_active_notify(move |switch| {
                         let on = switch.is_active();
                         if let Some(dusk_host) = Curtain::host_of(&url_dusk) {
-                            let is_private = {
+                            let (native, is_private) = {
                                 let tabs = state_dusk.tabs.lock().unwrap();
                                 tabs.iter()
                                     .find(|tab| tab.id == id_dusk)
-                                    .map(|tab| tab.private)
-                                    .unwrap_or(false)
+                                    .map(|tab| (tab.dusk_native, tab.private))
+                                    .unwrap_or((None, false))
                             };
-                            if !is_private {
-                                let measured_light = state_dusk
+                            if is_private {
+                                let known_dark = state_dusk
+                                    .dusk_seen
+                                    .lock()
+                                    .unwrap()
+                                    .get(&dusk_host)
+                                    .map(|light| !light);
+                                if let Some(web) = tab_web(&state_dusk, &id_dusk) {
+                                    web.evaluate_javascript(
+                                        &search_core::dusk::forced_script(
+                                            &dusk_host,
+                                            on,
+                                            known_dark,
+                                        ),
+                                        None,
+                                        None,
+                                        None::<&gtk4::gio::Cancellable>,
+                                        |_| {},
+                                    );
+                                }
+                                return;
+                            }
+                            let measured_light = native.map(|dark| !dark).unwrap_or_else(|| {
+                                state_dusk
                                     .dusk_seen
                                     .lock()
                                     .unwrap()
                                     .get(&dusk_host)
                                     .copied()
-                                    .unwrap_or(true);
-                                let mut prefs = state_dusk.prefs.lock().unwrap();
-                                prefs.set_dusk_choice(&dusk_host, on, measured_light);
-                                prefs.save(&state_dusk.prefs_path);
-                            }
+                                    .unwrap_or(true)
+                            });
+                            let mut prefs = state_dusk.prefs.lock().unwrap();
+                            prefs.set_dusk_choice(&dusk_host, on, measured_light);
+                            prefs.save(&state_dusk.prefs_path);
                         }
-                        dusk_set(&state_dusk, &id_dusk, on);
+                        redusk_tab(&state_dusk, &id_dusk);
                     });
                     content.append(&row);
                 }
@@ -5928,84 +5975,326 @@ fn veil_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::V
     );
 }
 
-/// Put this site's hidden things back on the page, before it draws:
-/// the stylesheet swaps at load start, so there is no flash of the
-/// thing being hidden again.
-/// Put Dusk's filter page on a tab, or take it off, and remember
-/// which state the document is in.
-fn dusk_set(state: &Shared, tab_id: &str, darkened: bool) {
-    let Some(web) = tab_web(state, tab_id) else {
-        return;
-    };
-    let script = if darkened {
-        search_core::dusk::APPLY_JS
-    } else {
-        search_core::dusk::REMOVE_JS
-    };
-    web.evaluate_javascript(script, None, None, None::<&gtk4::gio::Cancellable>, |_| {});
-    let mut tabs = state.tabs.lock().unwrap();
-    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-        tab.dusk_darkened = darkened;
+fn js_bool(value: &webkit6::javascriptcore::Value, property: &str) -> Option<bool> {
+    let property_value = value.object_get_property(property)?;
+    match property_value.to_string().as_ref() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 
-/// Settle one loaded page against Dusk: darken it, leave it, or
-/// measure it first and then do whichever the measuring says.
-fn apply_dusk(state: &Shared, tab_id: &str, url: &str) {
-    let Some(host) = Curtain::host_of(url) else {
+/// A page saying whether it is darkened, and what it
+/// measured (see the Mac's DuskRelay). Frames asking to be
+/// told are not answered in frame: WebKitGTK evaluates in
+/// the top frame only, so a framed page is not darkened on
+/// its own — known, and left for a frame-aware binding.
+fn dusk_message(
+    state: &Shared,
+    tab_id: &str,
+    value: &webkit6::javascriptcore::Value,
+    web: &WebView,
+    partner: bool,
+) {
+    if js_bool(value, "frame") == Some(true) {
         return;
+    }
+    let on = js_bool(value, "on").unwrap_or(false);
+    let dark = js_bool(value, "dark").unwrap_or(false);
+    let known = js_bool(value, "known") == Some(true);
+    let uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+    let host = Curtain::host_of(&uri);
+    // Which pane the address field drives owns the tab's
+    // Dusk state; the other pane only reports its site's
+    // measuring.
+    let (drives, private) = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| (tab.split_focus == partner, tab.private))
+            .unwrap_or((false, false))
     };
-    let (on, chosen, seen) = {
-        let prefs = state.prefs.lock().unwrap();
-        let seen = state.dusk_seen.lock().unwrap().get(&host).copied();
-        (prefs.dusk, prefs.dusk_override(&host), seen)
-    };
-    let frame_dark = *state.dark_frame.lock().unwrap();
-    match search_core::dusk::decide(on, frame_dark, chosen, seen) {
-        search_core::dusk::Action::Darken => dusk_set(state, tab_id, true),
-        search_core::dusk::Action::Leave => dusk_set(state, tab_id, false),
-        search_core::dusk::Action::Measure => {
-            let Some(web) = tab_web(state, tab_id) else {
-                return;
-            };
-            let state_measure = state.clone();
-            let tab_measure = tab_id.to_string();
-            let host_measure = host.clone();
-            web.evaluate_javascript(
-                search_core::dusk::MEASURE_JS,
-                None,
-                None,
-                None::<&gtk4::gio::Cancellable>,
-                move |result| {
-                    let measured_light =
-                        result.map(|value| value.to_string() == "light").unwrap_or(false);
-                    state_measure
-                        .dusk_seen
-                        .lock()
-                        .unwrap()
-                        .insert(host_measure, measured_light);
-                    let darkened = search_core::dusk::decide(
-                        true,
-                        *state_measure.dark_frame.lock().unwrap(),
-                        None,
-                        Some(measured_light),
-                    ) == search_core::dusk::Action::Darken;
-                    dusk_set(&state_measure, &tab_measure, darkened);
-                },
-            );
+    if known {
+        if drives {
+            let mut tabs = state.tabs.lock().unwrap();
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.dusk_native = Some(dark);
+            }
+        }
+        // A private tab remembers nothing, not even this.
+        if !private {
+            if let Some(host) = &host {
+                state
+                    .dusk_seen
+                    .lock()
+                    .unwrap()
+                    .insert(host.clone(), !dark);
+            }
+        }
+    }
+    if drives {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.dusk_darkened = on;
         }
     }
 }
 
-/// Re-settle every open page, for the frame going dark or light
-/// and for Dusk itself being switched.
-fn refresh_all_dusk(state: &Shared) {
-    let pages: Vec<(String, String)> = {
-        let tabs = state.tabs.lock().unwrap();
-        tabs.iter().map(|tab| (tab.id.clone(), tab.url.clone())).collect()
+/// Whether Dusk is doing anything at all: switched on in
+/// Settings and not paused for now (Ctrl+Alt+Shift+D).
+fn dusk_active(state: &Shared) -> bool {
+    state.prefs.lock().unwrap().dusk && !*state.dusk_paused.lock().unwrap()
+}
+
+/// The config a page on `host` is told when it should be
+/// taken over from its first frame, or None when it should
+/// be left to its own colours: the Mac's `script(for:)`.
+/// (The snapshot look sends its own script for a site
+/// first seen to be light.)
+fn dusk_wanted_config(state: &Shared, host: &str) -> Option<String> {
+    if !dusk_active(state) || !*state.dark_frame.lock().unwrap() {
+        return None;
+    }
+    let (choice, seen_light) = {
+        let prefs = state.prefs.lock().unwrap();
+        let seen = state.dusk_seen.lock().unwrap().get(host).copied();
+        (prefs.dusk_override(host), seen)
     };
-    for (id, url) in pages {
-        apply_dusk(state, &id, &url);
+    match choice {
+        Some(false) => None,
+        Some(true) => Some(search_core::dusk::config_json(
+            host,
+            choice,
+            seen_light.map(|light| !light),
+        )),
+        None => {
+            if seen_light == Some(true) {
+                Some(search_core::dusk::config_json(host, None, Some(false)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether a page on `host` is still to be looked at from
+/// outside it: on, the frame dark, and neither switched nor
+/// known light (the Mac's `unsure`).
+fn dusk_unsure(state: &Shared, host: &str) -> bool {
+    dusk_active(state)
+        && *state.dark_frame.lock().unwrap()
+        && state.prefs.lock().unwrap().dusk_override(host).is_none()
+        && state.dusk_seen.lock().unwrap().get(host).copied() != Some(true)
+}
+
+fn clear_dusk_script(state: &Shared, tab_id: &str, web: &WebView) {
+    let old = {
+        let mut tabs = state.tabs.lock().unwrap();
+        tabs.iter_mut()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.dusk_script.take())
+    };
+    if let Some(script) = old {
+        if let Some(manager) = web.user_content_manager() {
+            manager.remove_script(&script);
+        }
+    }
+}
+
+/// Before the document: a site known to be light is
+/// darkened from its first frame, never seen white, as on
+/// the Mac. The previous page's script is taken off first:
+/// it names another site.
+fn install_dusk_script(state: &Shared, tab_id: &str, web: &WebView, url: &str) {
+    let Some(host) = Curtain::host_of(url) else {
+        return;
+    };
+    clear_dusk_script(state, tab_id, web);
+    let Some(config) = dusk_wanted_config(state, &host) else {
+        return;
+    };
+    let Some(manager) = web.user_content_manager() else {
+        return;
+    };
+    let script = UserScript::new(
+        &search_core::dusk::page_script(&config),
+        UserContentInjectedFrames::AllFrames,
+        UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    );
+    manager.add_script(&script);
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.dusk_script = Some(script);
+    }
+}
+
+/// Whether a snapshot of a page is dark: how much of it is
+/// light, the Mac's `look` in Rust. None when there is no
+/// picture to be had.
+fn snapshot_dark(texture: &gtk4::gdk::Texture) -> Option<bool> {
+    fn linear(c: u8) -> f32 {
+        let v = c as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let (width, height) = (texture.width(), texture.height());
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let mut downloader = gtk4::gdk::TextureDownloader::new(texture);
+    downloader.set_format(gtk4::gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    let stride = stride as usize;
+    if stride < (width as usize) * 4 || bytes.len() < stride * height as usize {
+        return None;
+    }
+    let mut lit = 0usize;
+    for y in 0..height as usize {
+        let row = &bytes[y * stride..];
+        for x in 0..width as usize {
+            let i = x * 4;
+            let luminance =
+                0.2126 * linear(row[i]) + 0.7152 * linear(row[i + 1]) + 0.0722 * linear(row[i + 2]);
+            if luminance > 0.35 {
+                lit += 1;
+            }
+        }
+    }
+    Some(lit * 2 < (width * height) as usize)
+}
+
+/// A page on a site not known to be light, looked at from
+/// outside it as it is drawn. Light, and it is darkened
+/// now, and every page of the site after it from its first
+/// frame; dark, and it is left with nothing in it.
+fn dusk_look(state: &Shared, tab_id: &str, web: &WebView, url: &str) {
+    let Some(host) = Curtain::host_of(url) else {
+        return;
+    };
+    if !dusk_unsure(state, &host) {
+        return;
+    }
+    let darkened = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.dusk_darkened)
+            .unwrap_or(false)
+    };
+    if darkened {
+        return;
+    }
+    let state_look = state.clone();
+    let id_look = tab_id.to_string();
+    let host_look = host.clone();
+    let url_look = url.to_string();
+    let web_look = web.clone();
+    <WebView as webkit6::prelude::WebViewExt>::snapshot(
+        &web,
+        webkit6::SnapshotRegion::Visible,
+        webkit6::SnapshotOptions::NONE,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+        let Ok(texture) = result else {
+            return;
+        };
+        let Some(dark) = snapshot_dark(&texture) else {
+            return;
+        };
+        let url_now = web_look
+            .uri()
+            .map(|uri| uri.to_string())
+            .unwrap_or_default();
+        if url_now != url_look || !dusk_unsure(&state_look, &host_look) {
+            return;
+        }
+        let private = {
+            let mut tabs = state_look.tabs.lock().unwrap();
+            match tabs.iter_mut().find(|tab| tab.id == id_look) {
+                Some(tab) => {
+                    tab.dusk_native = Some(dark);
+                    tab.private
+                }
+                None => return,
+            }
+        };
+        // A private tab remembers nothing, not even this.
+        if !private {
+            state_look
+                .dusk_seen
+                .lock()
+                .unwrap()
+                .insert(host_look.clone(), !dark);
+        }
+        if !dark {
+            let config = search_core::dusk::config_json(&host_look, None, Some(false));
+            web_look.evaluate_javascript(
+                &search_core::dusk::page_script(&config),
+                None,
+                None,
+                None::<&gtk4::gio::Cancellable>,
+                |_| {},
+            );
+        }
+    });
+}
+
+/// The darkening as it now stands, into the page showing:
+/// taken over, let go, or, for a site not known yet,
+/// looked at.
+fn settle_dusk_web(state: &Shared, tab_id: &str, web: &WebView, url: &str) {
+    let Some(host) = Curtain::host_of(url) else {
+        return;
+    };
+    if dusk_unsure(state, &host) {
+        dusk_look(state, tab_id, web, url);
+        return;
+    }
+    let script = match dusk_wanted_config(state, &host) {
+        Some(config) => search_core::dusk::page_script(&config),
+        None => search_core::dusk::LET_GO.to_string(),
+    };
+    web.evaluate_javascript(
+        &script,
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        |_| {},
+    );
+}
+
+/// Re-settle one tab's primary page, for a hand switch of
+/// its site's darkening.
+fn redusk_tab(state: &Shared, tab_id: &str) {
+    let Some(web) = tab_web(state, tab_id) else {
+        return;
+    };
+    let url = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default()
+    };
+    settle_dusk_web(state, tab_id, &web, &url);
+}
+
+/// Re-settle every open page, for the frame going dark or
+/// light, Dusk itself being switched, and the pause.
+fn refresh_all_dusk(state: &Shared) {
+    let pages: Vec<(String, WebView, String)> = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .map(|tab| (tab.id.clone(), tab.web.clone(), tab.url.clone()))
+            .collect()
+    };
+    for (id, web, url) in pages {
+        settle_dusk_web(state, &id, &web, &url);
     }
 }
 
@@ -6052,39 +6341,60 @@ fn clear_site_data(state: &Shared) {
     );
 }
 
-/// Ctrl+Shift+D: darken this site, or let it go, against what it
-/// measured — kept only when it goes against the measuring.
+/// Ctrl+Shift+D: darken this site, or let it go, against
+/// what it measured — kept only when it goes against the
+/// measuring. A private tab's page is forced, kept nowhere.
 fn toggle_dusk_site(state: &Shared) {
     let Some(id) = current_tab_id(state) else {
         return;
     };
-    let (url, darkened) = {
+    let (url, darkened, native, private) = {
         let tabs = state.tabs.lock().unwrap();
         tabs.iter()
             .find(|tab| tab.id == id)
-            .map(|tab| (tab.url.clone(), tab.dusk_darkened))
+            .map(|tab| (tab.url.clone(), tab.dusk_darkened, tab.dusk_native, tab.private))
             .unwrap_or_default()
     };
     let Some(host) = Curtain::host_of(&url) else {
         return;
     };
-    if !state.prefs.lock().unwrap().dusk || !*state.dark_frame.lock().unwrap() {
+    if !dusk_active(state) || !*state.dark_frame.lock().unwrap() {
         return;
     }
-    let measured_light = state
-        .dusk_seen
-        .lock()
-        .unwrap()
-        .get(&host)
-        .copied()
-        .unwrap_or(true);
-    let now = !darkened;
+    let on = !darkened;
+    if private {
+        let known_dark = state
+            .dusk_seen
+            .lock()
+            .unwrap()
+            .get(&host)
+            .map(|light| !light);
+        if let Some(web) = tab_web(state, &id) {
+            web.evaluate_javascript(
+                &search_core::dusk::forced_script(&host, on, known_dark),
+                None,
+                None,
+                None::<&gtk4::gio::Cancellable>,
+                |_| {},
+            );
+        }
+        return;
+    }
+    let measured_light = native.map(|dark| !dark).unwrap_or_else(|| {
+        state
+            .dusk_seen
+            .lock()
+            .unwrap()
+            .get(&host)
+            .copied()
+            .unwrap_or(true)
+    });
     {
         let mut prefs = state.prefs.lock().unwrap();
-        prefs.set_dusk_choice(&host, now, measured_light);
+        prefs.set_dusk_choice(&host, on, measured_light);
         prefs.save(&state.prefs_path);
     }
-    dusk_set(state, &id, now);
+    redusk_tab(state, &id);
 }
 
 fn apply_veil_sheet(state: &Shared, tab_id: &str, uri: &str) {
@@ -6514,6 +6824,7 @@ fn build_ui(app: &Application) {
         curtain: Mutex::new(Curtain::load(&search_core::paths::hidden_file())),
         dark_frame: Mutex::new(initial_dark),
         dusk_seen: Mutex::new(std::collections::HashMap::new()),
+        dusk_paused: Mutex::new(false),
         session_path: search_core::paths::session_file(),
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
@@ -6720,6 +7031,17 @@ fn build_ui(app: &Application) {
             }
             if key == Key::R && modifiers.contains(ModifierType::SHIFT_MASK) {
                 toggle_reader(&state);
+                return Propagation::Stop;
+            }
+            if key == Key::D
+                && modifiers.contains(ModifierType::SHIFT_MASK)
+                && modifiers.contains(ModifierType::ALT_MASK)
+            {
+                {
+                    let mut paused = state.dusk_paused.lock().unwrap();
+                    *paused = !*paused;
+                }
+                refresh_all_dusk(&state);
                 return Propagation::Stop;
             }
             if key == Key::D && modifiers.contains(ModifierType::SHIFT_MASK) {
