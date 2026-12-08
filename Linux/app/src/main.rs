@@ -2669,6 +2669,10 @@ fn clear_kept_session(state: &Shared, tab_id: &str, web: &WebView) {
     }
 }
 
+/// Anything typed into the page, password boxes aside:
+/// such a page is not put to sleep.
+const TYPED_JS: &str = "(function(){var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.type==='password')continue;if('value' in e&&e.value!==e.defaultValue)return 'typed'}return ''})()";
+
 /// Put a tab to sleep: ask the page for anything typed and for
 /// its scroll, then let the page go. The title, address, and
 /// back-forward history stay; selecting the tab wakes it (see
@@ -2682,8 +2686,38 @@ fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
             return;
         }
     }
-    // The primary pane is the one asked and let go; the partner
-    // is let go with it below.
+    // The partner pane is asked first: typing there holds
+    // the tab too, as typing in the primary does below.
+    let partner = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.split_web.clone())
+    };
+    match partner {
+        Some(partner) => {
+            let state_p = state.clone();
+            let tab_p = tab_id.to_string();
+            partner.evaluate_javascript(
+                TYPED_JS,
+                None,
+                None,
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    let typed = result.map(|value| value.to_string() == "typed").unwrap_or(false);
+                    if !typed {
+                        sleep_tab_primary(&state_p, &tab_p, force);
+                    }
+                },
+            );
+        }
+        None => sleep_tab_primary(state, tab_id, force),
+    }
+}
+
+/// The primary pane asked for typed input, its scroll read
+/// and its sessionStorage kept, then both panes let go.
+fn sleep_tab_primary(state: &Shared, tab_id: &str, force: bool) {
     let Some(primary) = ({
         let tabs = state.tabs.lock().unwrap();
         tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.web.clone())
@@ -2693,7 +2727,7 @@ fn sleep_tab(state: &Shared, tab_id: &str, force: bool) {
     let state_typed = state.clone();
     let tab_typed = tab_id.to_string();
     primary.evaluate_javascript(
-        "(function(){var f=document.querySelectorAll('input,textarea,select');for(var i=0;i<f.length;i++){var e=f[i];if(e.type==='password')continue;if('value' in e&&e.value!==e.defaultValue)return 'typed'}return ''})()",
+        TYPED_JS,
         None,
         None,
         None::<&gtk4::gio::Cancellable>,
