@@ -835,6 +835,12 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
 
 // MARK: - small crypto and encoding helpers
 
+/// Decode standard base64 (the forgiving kind: padding optional,
+/// stray whitespace ignored). For data URLs and otherwise.
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    base64_decode(text)
+}
+
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let mut table = [255u8; 256];
     for (index, ch) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

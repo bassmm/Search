@@ -88,6 +88,8 @@ struct TabState {
     #[allow(dead_code)]
     label: Label,
     mark: Label,
+    mark_icon: gtk4::Image,
+    mark_stack: gtk4::Stack,
     private: bool,
     loaded: bool,
     reading: bool,
@@ -145,6 +147,8 @@ struct State {
     // keyring again. Secrets only, held in memory.
     passwords_cache: Mutex<Vec<(search_core::passwords::Kept, String)>>,
     passwords_warmed: Mutex<bool>,
+    // Hosts whose icon download is already under way.
+    favicon_fetching: Mutex<std::collections::HashSet<String>>,
     downloads_path: PathBuf,
     recent_closed: Mutex<Vec<search_core::session::Entry>>,
     bookmarks_bar: GtkBox,
@@ -458,6 +462,118 @@ fn next_id() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Where a site's icon is kept between runs, by host.
+fn favicon_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    let host = search_core::prefs::host_of(url)?;
+    Some(
+        search_core::paths::data_dir()
+            .join("favicons")
+            .join(format!("{host}.png")),
+    )
+}
+
+/// A site's cached icon as a small image, when one is kept.
+fn favicon_image(url: &str) -> Option<gtk4::Image> {
+    let texture = cached_favicon(url)?;
+    let image = gtk4::Image::new();
+    image.set_paintable(Some(&texture));
+    image.set_pixel_size(16);
+    image.set_valign(gtk4::Align::Center);
+    Some(image)
+}
+
+fn cached_favicon(url: &str) -> Option<gtk4::gdk::Texture> {
+    let path = favicon_cache_path(url)?;
+    gtk4::gdk::Texture::from_filename(&path).ok()
+}
+
+/// Download a site's icon when it has none kept: the page's own
+/// link first, then /favicon.ico. WebKitGTK's favicon database
+/// stays empty in this build, so the browser asks itself.
+fn maybe_fetch_favicon(state: &Shared, tab_id: &str, page_url: &str) {
+    let Some(host) = search_core::prefs::host_of(page_url) else {
+        return;
+    };
+    if cached_favicon(page_url).is_some() {
+        return;
+    }
+    {
+        let mut fetching = state.favicon_fetching.lock().unwrap();
+        if !fetching.insert(host.clone()) {
+            return;
+        }
+    }
+    let Some(web) = tab_web(state, tab_id) else {
+        state.favicon_fetching.lock().unwrap().remove(&host);
+        return;
+    };
+    let Some(origin) = search_core::prefs::origin_of(page_url) else {
+        state.favicon_fetching.lock().unwrap().remove(&host);
+        return;
+    };
+    let fallback = format!("{origin}/favicon.ico");
+    // The page loads its own icon (WebKit's networking, TLS and
+    // all), draws it small, and posts the PNG back. Cross-origin
+    // icons need the site's CORS blessing to be drawable; the
+    // retry without it only helps same-origin ones.
+    let script = format!(
+        "(function(){{var l=document.querySelector('link[rel~=\"icon\"]');var u=l?l.href:{};var done=false;function send(v){{if(done)return;done=true;try{{window.webkit.messageHandlers.officeFavicon.postMessage(v)}}catch(e){{}}}}function attempt(cors){{var i=new Image();if(cors)i.crossOrigin='anonymous';i.onload=function(){{try{{var c=document.createElement('canvas');c.width=48;c.height=48;c.getContext('2d').drawImage(i,0,0,48,48);send(c.toDataURL('image/png'))}}catch(e){{if(cors)attempt(false);else send('')}}}};i.onerror=function(){{if(cors)attempt(false);else send('')}};i.src=u}}attempt(true);setTimeout(function(){{send('')}},10000);}})()",
+        js_literal(&fallback)
+    );
+    web.evaluate_javascript(
+        &script,
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        |_| {},
+    );
+}
+
+/// What the icon loader answered with: a PNG data URL, or empty
+/// when the site has no usable icon and the letter stays.
+fn favicon_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value) {
+    let url = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default()
+    };
+    if let Some(host) = search_core::prefs::host_of(&url) {
+        state.favicon_fetching.lock().unwrap().remove(&host);
+    }
+    let data_url = value.to_string();
+    let Some(encoded) = data_url.strip_prefix("data:image/png;base64,") else {
+        return;
+    };
+    let Some(bytes) = search_core::import::decode_base64(encoded) else {
+        return;
+    };
+    let Ok(texture) = gtk4::gdk::Texture::from_bytes(&gtk4::glib::Bytes::from(&bytes[..]))
+    else {
+        return;
+    };
+    store_favicon(&url, &texture);
+    {
+        let tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) {
+            tab.mark_icon.set_paintable(Some(&texture));
+            tab.mark_stack.set_visible_child_name("icon");
+        }
+    }
+    refresh_bookmarks_bar(state);
+}
+
+fn store_favicon(url: &str, texture: &gtk4::gdk::Texture) {
+    let Some(path) = favicon_cache_path(url) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = texture.save_to_png(path.as_path());
+}
+
 /// The letter shown in a tab's mark until its favicon arrives: the
 /// first letter of the title, else of the host.
 fn mark_text(title: &str, url: &str) -> String {
@@ -579,6 +695,12 @@ fn add_tab(
         manager.connect_script_message_received(Some("officeForms"), move |_, value| {
             forms_message(&state_msg, &id_msg, value);
         });
+        manager.register_script_message_handler("officeFavicon", None);
+        let state_fav = state.clone();
+        let id_fav = id.clone();
+        manager.connect_script_message_received(Some("officeFavicon"), move |_, value| {
+            favicon_message(&state_fav, &id_fav, value);
+        });
     }
 
     let row = ListBoxRow::new();
@@ -586,7 +708,18 @@ fn add_tab(
     let mark = Label::new(Some(&mark_text(title, url)));
     mark.add_css_class("search-tab-mark");
     mark.set_valign(gtk4::Align::Center);
-    row_box.append(&mark);
+    let mark_icon = gtk4::Image::new();
+    mark_icon.set_pixel_size(16);
+    mark_icon.set_valign(gtk4::Align::Center);
+    let mark_stack = gtk4::Stack::new();
+    mark_stack.add_named(&mark, Some("letter"));
+    mark_stack.add_named(&mark_icon, Some("icon"));
+    mark_stack.set_visible_child_name("letter");
+    if let Some(texture) = cached_favicon(url) {
+        mark_icon.set_paintable(Some(&texture));
+        mark_stack.set_visible_child_name("icon");
+    }
+    row_box.append(&mark_stack);
     let label = Label::new(Some(&tab_display(title, url, private)));
     label.add_css_class("search-tab-title");
     label.set_hexpand(true);
@@ -714,6 +847,7 @@ fn add_tab(
                 }
                 record_history(&state, &id_load);
                 save_session(&state);
+                maybe_fetch_favicon(&state, &id_load, &page_url);
                 settle_sign_in(&state, &id_load);
                 if let Ok(pair) = std::env::var("SEARCH_LINUX_TEST_PASSWORD") {
                     use std::sync::atomic::{AtomicBool, Ordering};
@@ -931,6 +1065,27 @@ fn add_tab(
         });
     }
     {
+        // The site's icon, when WebKit has one: onto the tab's
+        // mark, into the cache, and into the bookmarks bar.
+        let state = state.clone();
+        let id_fav = id.clone();
+        web.connect_favicon_notify(move |web| {
+            let Some(texture) = web.favicon() else {
+                return;
+            };
+            let url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+            store_favicon(&url, &texture);
+            {
+                let tabs = state.tabs.lock().unwrap();
+                if let Some(tab) = tabs.iter().find(|tab| tab.id == id_fav) {
+                    tab.mark_icon.set_paintable(Some(&texture));
+                    tab.mark_stack.set_visible_child_name("icon");
+                }
+            }
+            refresh_bookmarks_bar(&state);
+        });
+    }
+    {
         // A form on its way out: let the script say what is in
         // its boxes before the page goes.
         web.connect_decide_policy(move |web, decision, kind| {
@@ -1043,6 +1198,8 @@ fn add_tab(
         row,
         label,
         mark: mark.clone(),
+        mark_icon: mark_icon.clone(),
+        mark_stack: mark_stack.clone(),
         private,
         loaded: false,
         reading: false,
@@ -1532,6 +1689,7 @@ fn show_sites_popover(state: &Shared, parent: &Button, title: &str, sites: &[(St
         let (row, open, _delete) = panel_row_shell(
             if site_title.is_empty() { url } else { site_title },
             &display_host_path(url),
+            Some(url),
             false,
         );
         let state = state.clone();
@@ -1557,9 +1715,18 @@ fn show_sites_popover(state: &Shared, parent: &Button, title: &str, sites: &[(St
 fn bar_button(state: &Shared, node: &Bookmark) -> Button {
     match node {
         Bookmark::Site { title, url } => {
-            let button = Button::with_label(title);
+            let button = Button::new();
             button.add_css_class("search-bar-item");
             button.set_tooltip_text(Some(url.as_str()));
+            let inner = GtkBox::new(Orientation::Horizontal, 6);
+            if let Some(icon) = favicon_image(url) {
+                inner.append(&icon);
+            }
+            let label = Label::new(Some(title));
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            label.set_max_width_chars(24);
+            inner.append(&label);
+            button.set_child(Some(&inner));
             let state = state.clone();
             let url = url.clone();
             button.connect_clicked(move |_| open_bookmark_url(&state, &url));
@@ -1613,11 +1780,23 @@ fn refresh_bookmarks_bar(state: &Shared) {
     }
 }
 
-fn panel_row_shell(title: &str, caption: &str, show_delete: bool) -> (GtkBox, Button, Button) {
+fn panel_row_shell(
+    title: &str,
+    caption: &str,
+    url: Option<&str>,
+    show_delete: bool,
+) -> (GtkBox, Button, Button) {
     let row = GtkBox::new(Orientation::Horizontal, 4);
     let open = Button::new();
     open.add_css_class("search-panel-row");
     open.set_hexpand(true);
+    let outer = GtkBox::new(Orientation::Horizontal, 8);
+    outer.set_hexpand(true);
+    if let Some(url) = url {
+        if let Some(icon) = favicon_image(url) {
+            outer.append(&icon);
+        }
+    }
     let inner = GtkBox::new(Orientation::Vertical, 1);
     inner.set_hexpand(true);
     let title_label = Label::new(Some(title));
@@ -1631,7 +1810,8 @@ fn panel_row_shell(title: &str, caption: &str, show_delete: bool) -> (GtkBox, Bu
     caption_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     inner.append(&title_label);
     inner.append(&caption_label);
-    open.set_child(Some(&inner));
+    outer.append(&inner);
+    open.set_child(Some(&outer));
     let delete = Button::from_icon_name("window-close-symbolic");
     delete.add_css_class("search-door");
     delete.set_valign(gtk4::Align::Center);
@@ -1690,6 +1870,7 @@ fn refresh_history_panel(state: &Shared, list: &GtkBox, search: &Entry) {
                 &visit.title
             },
             &display_host_path(&visit.url),
+            Some(&visit.url),
             true,
         );
         {
@@ -1737,6 +1918,7 @@ fn refresh_bookmarks_panel(state: &Shared, list: &GtkBox, search: &Entry) {
         let (row, open, delete) = panel_row_shell(
             if title.is_empty() { url } else { title },
             &display_host_path(url),
+            Some(url),
             true,
         );
         {
@@ -1799,7 +1981,7 @@ fn refresh_downloads_panel(state: &Shared, list: &GtkBox, search: &Entry) {
         } else {
             format!("{} \u{00b7} {}", display_host_path(&record.path), state_text)
         };
-        let (row, open, delete) = panel_row_shell(&record.filename, &caption, true);
+        let (row, open, delete) = panel_row_shell(&record.filename, &caption, None, true);
         {
             let state = state.clone();
             let path = record.path.clone();
@@ -4270,6 +4452,7 @@ fn build_ui(app: &Application) {
         downloads_path: search_core::paths::downloads_file(),
         passwords_cache: Mutex::new(Vec::new()),
         passwords_warmed: Mutex::new(false),
+        favicon_fetching: Mutex::new(std::collections::HashSet::new()),
         recent_closed: Mutex::new(Vec::new()),
         bookmarks_bar,
         panels: Mutex::new(Panels::default()),
