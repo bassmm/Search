@@ -23,12 +23,16 @@ use gtk4::{
     Label, ListBox, ListBoxRow, Orientation, ScrolledWindow, Stack,
 };
 use search_core::bookmarks::{Bookmark, Bookmarks};
+use search_core::curtain::Curtain;
 use search_core::design::Look;
 use search_core::downloads::{DownloadState, Store as DownloadStore};
 use search_core::history::History;
 use search_core::prefs::Prefs;
 use webkit6::prelude::*;
-use webkit6::{FindOptions, NetworkSession, UserContentFilter, WebView};
+use webkit6::{
+    FindOptions, NetworkSession, UserContentFilter, UserContentInjectedFrames, UserScript,
+    UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebView,
+};
 
 const APP_ID: &str = "app.search.Linux";
 const FILTER_ID: &str = "search-starter-v1";
@@ -49,6 +53,9 @@ struct TabState {
     mark: Label,
     private: bool,
     loaded: bool,
+    reading: bool,
+    picking: bool,
+    veil_sheet: Option<UserStyleSheet>,
     url: String,
     title: String,
     // Keeps a private tab's ephemeral session alive for the tab's life.
@@ -84,6 +91,7 @@ struct State {
     recent_closed: Mutex<Vec<search_core::session::Entry>>,
     bookmarks_bar: GtkBox,
     panels: Mutex<Panels>,
+    curtain: Mutex<Curtain>,
     session_path: PathBuf,
     history_path: PathBuf,
     bookmarks_path: PathBuf,
@@ -476,6 +484,25 @@ fn add_tab(
     } else if let Some(default_session) = web.network_session() {
         wire_downloads(state, &default_session);
     }
+    // The hide-element picker lives in the page from the start, so
+    // the first click of a pointing session always lands. It only
+    // speaks when pointed with.
+    if let Some(manager) = web.user_content_manager() {
+        manager.register_script_message_handler("officeVeil", None);
+        let picker = UserScript::new(
+            search_core::curtain::PICKER_JS,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        );
+        manager.add_script(&picker);
+        let state_msg = state.clone();
+        let id_msg = id.clone();
+        manager.connect_script_message_received(Some("officeVeil"), move |_, value| {
+            veil_message(&state_msg, &id_msg, value);
+        });
+    }
 
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
@@ -528,7 +555,16 @@ fn add_tab(
         let entry = state.entry.clone();
         let stack = state.stack.clone();
         web.connect_load_changed(move |web, event| {
-            if event == webkit6::LoadEvent::Finished {
+            if event == webkit6::LoadEvent::Started {
+                {
+                    let mut tabs = state.tabs.lock().unwrap();
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_load) {
+                        tab.reading = false;
+                    }
+                }
+                let started_uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+                apply_veil_sheet(&state, &id_load, &started_uri);
+            } else if event == webkit6::LoadEvent::Finished {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
                 {
@@ -551,6 +587,13 @@ fn add_tab(
                 }
                 record_history(&state, &id_load);
                 save_session(&state);
+                if std::env::var_os("SEARCH_LINUX_SHOW_READER").is_some() {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static DONE: AtomicBool = AtomicBool::new(false);
+                    if !DONE.swap(true, Ordering::Relaxed) {
+                        toggle_reader(&state);
+                    }
+                }
             }
         });
     }
@@ -582,6 +625,9 @@ fn add_tab(
         mark: mark.clone(),
         private,
         loaded: false,
+        reading: false,
+        picking: false,
+        veil_sheet: None,
         url: url.to_string(),
         title: title.to_string(),
         session,
@@ -1433,6 +1479,222 @@ fn toggle_panel(state: &Shared, kind: PanelKind, parent: &Button) {
     }
 }
 
+fn current_dark(state: &Shared) -> bool {
+    if let Some(forced) = forced_dark() {
+        return forced;
+    }
+    let look = state.prefs.lock().unwrap().look;
+    let system_dark = gtk4::Settings::default()
+        .map(|s| s.is_gtk_application_prefer_dark_theme())
+        .unwrap_or(false);
+    look.resolve(system_dark)
+}
+
+/// Toggle reading mode on the front tab. On, the page script guesses
+/// the article and presents it in the reader sheet. Off, the page
+/// reloads, because the article replaced the page's own drawing.
+fn toggle_reader(state: &Shared) {
+    let Some(id) = current_tab_id(state) else {
+        return;
+    };
+    let Some(web) = current_web(state) else {
+        return;
+    };
+    let reading = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.reading)
+            .unwrap_or(false)
+    };
+    if reading {
+        web.reload();
+        return;
+    }
+    let look = if current_dark(state) { "dark" } else { "light" };
+    let state_cb = state.clone();
+    web.evaluate_javascript(
+        &search_core::reader::script_for(look),
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| match result {
+            Ok(value) => {
+                let text = value.to_string();
+                if text.contains("read") {
+                    let mut tabs = state_cb.tabs.lock().unwrap();
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.reading = true;
+                    }
+                } else {
+                    eprintln!("reader: script answered {text:?}");
+                }
+            }
+            Err(error) => eprintln!("reader: script failed: {error}"),
+        },
+    );
+}
+
+fn js_string(value: &webkit6::javascriptcore::Value, property: &str) -> String {
+    let Some(property_value) = value.object_get_property(property) else {
+        return String::new();
+    };
+    let text = property_value.to_string();
+    if text == "undefined" {
+        String::new()
+    } else {
+        text.to_string()
+    }
+}
+
+/// A pick from the hide-element picker: hide the thing on this site,
+/// keep it hidden, and take it off the page in front of you now.
+fn veil_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value) {
+    let trouble = js_string(value, "trouble");
+    if !trouble.is_empty() {
+        eprintln!("hide elements: {trouble}");
+        return;
+    }
+    if js_string(value, "off") == "true" {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.picking = false;
+        }
+        return;
+    }
+    let selector = js_string(value, "selector");
+    if selector.is_empty() {
+        return;
+    }
+    let label = js_string(value, "label");
+    let note = js_string(value, "note");
+    let (url, web) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.url.clone(), tab.web.clone())
+    };
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.picking = false;
+        }
+    }
+    let Some(host) = Curtain::host_of(&url) else {
+        return;
+    };
+    let css = {
+        let mut curtain = state.curtain.lock().unwrap();
+        curtain.hide(&selector, &label, &note, &host);
+        curtain.save(&search_core::paths::hidden_file());
+        curtain.css(Some(&host), None)
+    };
+    web.evaluate_javascript(
+        &search_core::curtain::style_script(&css),
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        |_| {},
+    );
+}
+
+/// Put this site's hidden things back on the page, before it draws:
+/// the stylesheet swaps at load start, so there is no flash of the
+/// thing being hidden again.
+fn apply_veil_sheet(state: &Shared, tab_id: &str, uri: &str) {
+    let host = Curtain::host_of(uri);
+    let css = state
+        .curtain
+        .lock()
+        .unwrap()
+        .css(host.as_deref(), None);
+    let (web, old_sheet) = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.web.clone(), tab.veil_sheet.take())
+    };
+    let Some(manager) = web.user_content_manager() else {
+        return;
+    };
+    if let Some(old) = old_sheet {
+        manager.remove_style_sheet(&old);
+    }
+    if !css.is_empty() {
+        let sheet = UserStyleSheet::new(
+            &css,
+            UserContentInjectedFrames::AllFrames,
+            UserStyleLevel::Author,
+            &[],
+            &[],
+        );
+        manager.add_style_sheet(&sheet);
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.veil_sheet = Some(sheet);
+        }
+    }
+}
+
+/// Point at a thing to hide it, or stop pointing. The picker script
+/// lives in the page from the start; only its pointing is toggled.
+fn toggle_picking(state: &Shared) {
+    let Some(id) = current_tab_id(state) else {
+        return;
+    };
+    let Some(web) = current_web(state) else {
+        return;
+    };
+    let picking = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.picking)
+            .unwrap_or(false)
+    };
+    let script = if picking {
+        "window.__officeVeil && window.__officeVeil.off();"
+    } else {
+        "window.__officeVeil && window.__officeVeil.on();"
+    };
+    web.evaluate_javascript(
+        script,
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        |_| {},
+    );
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+        tab.picking = !picking;
+    }
+}
+
+/// Bring back the last thing hidden on this site.
+fn undo_veil(state: &Shared) {
+    let Some(id) = current_tab_id(state) else {
+        return;
+    };
+    let url = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default()
+    };
+    let Some(host) = Curtain::host_of(&url) else {
+        return;
+    };
+    let mut curtain = state.curtain.lock().unwrap();
+    if curtain.undo(&host).is_some() {
+        curtain.save(&search_core::paths::hidden_file());
+    }
+    drop(curtain);
+    apply_veil_sheet(state, &id, &url);
+}
+
 fn reopen_closed(state: &Shared) {
     let entry = {
         let mut recent = state.recent_closed.lock().unwrap();
@@ -1600,7 +1862,11 @@ fn build_ui(app: &Application) {
     let bookmark_button = Button::from_icon_name("non-starred-symbolic");
     bookmark_button.add_css_class("search-door");
     bookmark_button.set_tooltip_text(Some("Bookmark this page"));
+    let reader_button = Button::with_label("Reader");
+    reader_button.add_css_class("search-door");
+    reader_button.set_tooltip_text(Some("Reader mode"));
     pill.append(&entry);
+    pill.append(&reader_button);
     pill.append(&bookmark_button);
     pill.set_visible(false);
     overlay.add_overlay(&pill);
@@ -1684,6 +1950,7 @@ fn build_ui(app: &Application) {
         recent_closed: Mutex::new(Vec::new()),
         bookmarks_bar,
         panels: Mutex::new(Panels::default()),
+        curtain: Mutex::new(Curtain::load(&search_core::paths::hidden_file())),
         session_path: search_core::paths::session_file(),
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
@@ -1761,6 +2028,10 @@ fn build_ui(app: &Application) {
     {
         let state = state.clone();
         bookmark_button.connect_clicked(move |_| toggle_bookmark(&state));
+    }
+    {
+        let state = state.clone();
+        reader_button.connect_clicked(move |_| toggle_reader(&state));
     }
     {
         let state = state.clone();
@@ -1873,6 +2144,18 @@ fn build_ui(app: &Application) {
             }
             if key == Key::T && modifiers.contains(ModifierType::SHIFT_MASK) {
                 reopen_closed(&state);
+                return Propagation::Stop;
+            }
+            if key == Key::R && modifiers.contains(ModifierType::SHIFT_MASK) {
+                toggle_reader(&state);
+                return Propagation::Stop;
+            }
+            if key == Key::H && modifiers.contains(ModifierType::SHIFT_MASK) {
+                toggle_picking(&state);
+                return Propagation::Stop;
+            }
+            if key == Key::Z && modifiers.contains(ModifierType::SHIFT_MASK) {
+                undo_veil(&state);
                 return Propagation::Stop;
             }
             match key {

@@ -84,10 +84,15 @@ window on its own Wayland socket.
    through the same design tokens. Downloads are recorded as they
    land, and closed tabs reopen with `Ctrl+Shift+T`, even across a
    restart.
-5. **Next:** reader mode, hide-element, context menus, the site
-   card, passwords through the freedesktop Secret Service, and the
-   import UI.
-6. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
+5. **Done:** reader mode (`Ctrl+Shift+R` or the Reader button in
+   the address pill) running the Mac app's own page scripts,
+   extracted by `scripts/extract-js.py`, and hide-element
+   (`Ctrl+Shift+H` to point, `Ctrl+Shift+Z` to bring back), with
+   hidden things kept per site in `hidden.json` and reapplied
+   before the page draws.
+6. **Next:** context menus, the site card, passwords through the
+   freedesktop Secret Service, and the import UI.
+7. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
 

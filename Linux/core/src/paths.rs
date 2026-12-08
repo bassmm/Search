@@ -44,6 +44,10 @@ pub fn downloads_file() -> PathBuf {
     data_dir().join("downloads.json")
 }
 
+pub fn hidden_file() -> PathBuf {
+    data_dir().join("hidden.json")
+}
+
 pub fn filters_dir() -> PathBuf {
     data_dir().join("content-filters")
 }

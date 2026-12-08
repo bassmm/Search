@@ -290,7 +290,7 @@ fn widget_rules() -> &'static str {
      button.search-light-min { background-color: #febc2e; }\n\
      button.search-light-max { background-color: #28c840; }\n\
      box.search-page-card { background-color: @search-ground; border: 1px solid @search-hairline; \
-       border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,0.10); overflow: hidden; }\n\
+       border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,0.10); }\n\
      box.search-address-pill { background-color: @search-ground; border: 1px solid @search-hairline; \
        border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 4px 6px 4px 12px; }\n\
      entry.search-entry-plain { background: transparent; border: none; box-shadow: none; \
