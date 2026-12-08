@@ -293,19 +293,145 @@ pub const SPACE_COLOURS: [Rgb; 6] = [
 
 pub const SPACE_COLOUR_NAMES: [&str; 6] = ["None", "Blue", "Green", "Orange", "Red", "Violet"];
 
-/// The frame ground washed with a space's colour, as the Mac's
-/// `Spaces.wash` draws it: the colour at 0.07 over a light frame,
-/// 0.11 over a dark one (Subtle strength; Rich and Vivid, with
-/// their OKLab toning, are not ported). None, or an index out of
-/// range from a newer Search, washes nothing, so such a space
-/// looks exactly as unwashed ones do.
-pub fn space_wash_hex(colour: i32, dark: bool) -> Option<String> {
+/// A colour in Björn Ottosson's OKLab, as in the Mac's
+/// `SpaceGradient.swift`: the wash strengths mix and hold
+/// colours there, where steps look even.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OkLab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+impl OkLab {
+    pub fn from_rgb(colour: Rgb) -> OkLab {
+        fn linear(c: f32) -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let (lr, lg, lb) = (linear(colour.r), linear(colour.g), linear(colour.b));
+        let l = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).cbrt();
+        let m = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).cbrt();
+        let s = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).cbrt();
+        OkLab {
+            l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        }
+    }
+
+    fn linear(&self) -> (f32, f32, f32) {
+        let l = (self.l + 0.3963377774 * self.a + 0.2158037573 * self.b).powi(3);
+        let m = (self.l - 0.1055613458 * self.a - 0.0638541728 * self.b).powi(3);
+        let s = (self.l - 0.0894841775 * self.a - 1.2914855480 * self.b).powi(3);
+        (
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+        )
+    }
+
+    fn in_gamut(&self) -> bool {
+        let (r, g, b) = self.linear();
+        let e = 1e-6;
+        r >= -e && r <= 1.0 + e && g >= -e && g <= 1.0 + e && b >= -e && b <= 1.0 + e
+    }
+
+    /// Gamma-encoded sRGB. A colour sRGB can't show keeps its
+    /// lightness and hue and loses only as much chroma as it
+    /// must, as on the Mac.
+    pub fn to_rgb(&self) -> Rgb {
+        let mut colour = *self;
+        if !colour.in_gamut() {
+            let (mut low, mut high) = (0.0f32, 1.0f32);
+            for _ in 0..16 {
+                let mid = (low + high) / 2.0;
+                let scaled = OkLab { l: colour.l, a: colour.a * mid, b: colour.b * mid };
+                if scaled.in_gamut() {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            colour = OkLab { l: colour.l, a: colour.a * low, b: colour.b * low };
+        }
+        fn encode(c: f32) -> f32 {
+            let c = c.clamp(0.0, 1.0);
+            if c <= 0.0031308 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            }
+        }
+        let (r, g, b) = colour.linear();
+        Rgb::rgb(encode(r), encode(g), encode(b))
+    }
+
+    pub fn chroma(&self) -> f32 {
+        (self.a * self.a + self.b * self.b).sqrt()
+    }
+
+    /// Held to the wash's band: lightness 0.56...0.80, chroma at
+    /// most 0.20, as the Mac's `held` does.
+    pub fn held(&self) -> OkLab {
+        let chroma = self.chroma();
+        let scale = if chroma > 0.20 { 0.20 / chroma } else { 1.0 };
+        OkLab {
+            l: self.l.clamp(0.56, 0.80),
+            a: self.a * scale,
+            b: self.b * scale,
+        }
+    }
+}
+
+/// How strongly a space's colour washes the chrome, named as
+/// the Mac names it. Anything unrecognised is Subtle, as a
+/// strength from a newer Search reads there.
+pub const SPACE_STRENGTHS: [&str; 3] = ["subtle", "rich", "vivid"];
+
+fn wash_opacity(strength: &str, dark: bool) -> f32 {
+    match strength {
+        "rich" => if dark { 0.22 } else { 0.18 },
+        "vivid" => if dark { 0.40 } else { 0.30 },
+        _ => if dark { 0.11 } else { 0.07 },
+    }
+}
+
+/// The colour as a wash strength wears it: Rich deepens it in a
+/// dark window, Vivid holds its lightness to a band, and both
+/// press its chroma up — no more than the band allows, as the
+/// Mac's `tone` does. Subtle is the colour as held.
+fn wash_tone(lab: OkLab, strength: &str, dark: bool) -> OkLab {
+    let (boost, lo, hi) = match strength {
+        "rich" => (1.15, 0.0, if dark { 0.72 } else { 1.0 }),
+        "vivid" => (1.3, if dark { 0.48 } else { 0.62 }, if dark { 0.58 } else { 1.0 }),
+        _ => return lab,
+    };
+    let chroma = lab.chroma();
+    let wanted = (chroma * boost).min(chroma.max(0.20));
+    let scale = if chroma > 1e-9 { wanted / chroma } else { 1.0 };
+    OkLab {
+        l: lab.l.clamp(lo, hi),
+        a: lab.a * scale,
+        b: lab.b * scale,
+    }
+}
+
+/// The frame ground washed with a space's colour at a strength,
+/// as the Mac's `Spaces.wash` draws it. None, or an index out
+/// of range from a newer Search, washes nothing, so such a
+/// space looks exactly as unwashed ones do.
+pub fn space_wash_hex_strength(colour: i32, strength: &str, dark: bool) -> Option<String> {
     if colour < 1 || colour as usize >= SPACE_COLOURS.len() {
         return None;
     }
-    let alpha = if dark { 0.11 } else { 0.07 };
+    let alpha = wash_opacity(strength, dark);
     let frame = Palette::FRAME.for_dark(dark);
-    let tone = SPACE_COLOURS[colour as usize];
+    let lab = OkLab::from_rgb(SPACE_COLOURS[colour as usize]).held();
+    let tone = wash_tone(lab, strength, dark).to_rgb();
     let blend = |ground: f32, wash: f32| ground * (1.0 - alpha) + wash * alpha;
     Some(
         Rgb::rgb(
@@ -317,14 +443,22 @@ pub fn space_wash_hex(colour: i32, dark: bool) -> Option<String> {
     )
 }
 
+pub fn space_wash_hex(colour: i32, dark: bool) -> Option<String> {
+    space_wash_hex_strength(colour, "subtle", dark)
+}
+
 /// The stylesheet with a space's wash over the frame colour:
 /// the later definition is the one GTK keeps.
-pub fn stylesheet_with_wash(dark: bool, colour: i32) -> String {
+pub fn stylesheet_with_wash_strength(dark: bool, colour: i32, strength: &str) -> String {
     let base = stylesheet(dark);
-    match space_wash_hex(colour, dark) {
+    match space_wash_hex_strength(colour, strength, dark) {
         Some(hex) => format!("{base}\n@define-color search-frame {hex};\n"),
         None => base,
     }
+}
+
+pub fn stylesheet_with_wash(dark: bool, colour: i32) -> String {
+    stylesheet_with_wash_strength(dark, colour, "subtle")
 }
 
 fn widget_rules() -> &'static str {
@@ -489,6 +623,26 @@ mod tests {
         let washed = stylesheet_with_wash(false, 1);
         assert!(washed.contains("@define-color search-frame #e7ecf4;"));
         assert_eq!(stylesheet_with_wash(false, 0), stylesheet(false));
+    }
+
+    #[test]
+    fn rich_and_vivid_washes_match_the_mac_toning() {
+        // Values computed independently from SpaceGradient.swift:
+        // OKLab held, toned (chroma boost, lightness band), blended
+        // at the strength's opacity over the frame.
+        assert_eq!(space_wash_hex_strength(1, "rich", false).as_deref(), Some("#d2dff6"));
+        assert_eq!(space_wash_hex_strength(1, "rich", true).as_deref(), Some("#1b2c47"));
+        assert_eq!(space_wash_hex_strength(1, "vivid", false).as_deref(), Some("#bcd2f7"));
+        assert_eq!(space_wash_hex_strength(1, "vivid", true).as_deref(), Some("#1c396b"));
+        // An unknown strength reads as Subtle, as on the Mac.
+        assert_eq!(space_wash_hex_strength(1, "neon", false), space_wash_hex(1, false));
+        // OKLab round-trips the palette colours.
+        for colour in SPACE_COLOURS {
+            let back = OkLab::from_rgb(colour).to_rgb();
+            assert!((back.r - colour.r).abs() < 0.002);
+            assert!((back.g - colour.g).abs() < 0.002);
+            assert!((back.b - colour.b).abs() < 0.002);
+        }
     }
 
     #[test]

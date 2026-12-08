@@ -29,6 +29,10 @@ pub struct SpaceDef {
     /// folder in Settings, as on the Mac.
     #[serde(default)]
     pub downloads: String,
+    /// How strongly the colour washes: "subtle", "rich", or
+    /// "vivid". Empty (and anything unrecognised) is Subtle.
+    #[serde(default)]
+    pub strength: String,
 }
 
 impl SpaceDef {
@@ -38,6 +42,7 @@ impl SpaceDef {
             name: "Personal".to_string(),
             colour: 0,
             downloads: String::new(),
+            strength: String::new(),
         }
     }
 }
@@ -239,6 +244,7 @@ mod tests {
                     name: "Work".into(),
                     colour: 1,
                     downloads: "/home/bassam/Downloads/Work".into(),
+                    strength: "rich".into(),
                 },
             ],
             active_space: "work".into(),
