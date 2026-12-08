@@ -58,6 +58,21 @@ pub struct Prefs {
     /// with Never, so it is not made again.
     #[serde(default)]
     pub password_never: Vec<String>,
+    /// Dusk: darken sites that have no dark look of their own,
+    /// while the frame is dark (Settings › Appearance on the Mac).
+    /// Off unless turned on.
+    #[serde(default)]
+    pub dusk: bool,
+    /// Per-site Dusk choices that went against the measuring, by
+    /// host (www stripped, like the curtain's hosts). A choice
+    /// that agrees with the measuring is not kept.
+    #[serde(default)]
+    pub dusk_sites: std::collections::BTreeMap<String, bool>,
+    /// Sites kept awake from their site card: never put to sleep
+    /// when tab sleeping arrives. Stored now so the choice is
+    /// kept, as on the Mac.
+    #[serde(default)]
+    pub awake_sites: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -80,6 +95,9 @@ impl Default for Prefs {
             passwords_offer: true,
             passwords_fill: true,
             password_never: Vec::new(),
+            dusk: false,
+            dusk_sites: Default::default(),
+            awake_sites: Vec::new(),
         }
     }
 }
@@ -147,6 +165,44 @@ impl Prefs {
     /// when the site was never sized.
     pub fn zoom_for(&self, host: &str) -> f64 {
         self.zoom.get(host).copied().unwrap_or(1.0)
+    }
+
+    /// What was chosen for this host's Dusk, when it went against
+    /// the measuring: `Some(true)` darkened by hand, `Some(false)`
+    /// left alone by hand, `None` following the measuring.
+    pub fn dusk_override(&self, host: &str) -> Option<bool> {
+        self.dusk_sites.get(host).copied()
+    }
+
+    /// Record a Dusk choice for a host: darkened or not, against
+    /// what the page measured (true when it measured light, the
+    /// default taken for an unmeasured page). A choice that agrees
+    /// with the measuring is not kept, as on the Mac.
+    pub fn set_dusk_choice(&mut self, host: &str, darkened: bool, measured_light: bool) {
+        match crate::dusk::choose(darkened, measured_light) {
+            Some(value) => {
+                self.dusk_sites.insert(host.to_string(), value);
+            }
+            None => {
+                self.dusk_sites.remove(host);
+            }
+        }
+    }
+
+    /// Whether this host is kept awake from its site card.
+    pub fn awake_kept(&self, host: &str) -> bool {
+        self.awake_sites.iter().any(|kept| kept == host)
+    }
+
+    /// Keep a host awake, or let it sleep again.
+    pub fn set_awake(&mut self, host: &str, kept: bool) {
+        if kept {
+            if !self.awake_kept(host) {
+                self.awake_sites.push(host.to_string());
+            }
+        } else {
+            self.awake_sites.retain(|site| site != host);
+        }
     }
 
     /// Remember this host's page size. Actual size forgets, so the
@@ -232,6 +288,9 @@ mod tests {
             passwords_offer: true,
             passwords_fill: true,
             password_never: Vec::new(),
+            dusk: true,
+            dusk_sites: [("example.com".into(), false)].into_iter().collect(),
+            awake_sites: vec!["example.com".into()],
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);

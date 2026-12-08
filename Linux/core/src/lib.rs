@@ -13,6 +13,7 @@ pub mod prefs;
 pub mod reader;
 pub mod bookmarks;
 pub mod curtain;
+pub mod dusk;
 pub mod history;
 pub mod import;
 pub mod passwords;
