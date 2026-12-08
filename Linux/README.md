@@ -97,9 +97,15 @@ window on its own Wayland socket.
    zoom (`Ctrl` `+`, `-`, `0`), the blocker and sound switches, and
    per-site camera, microphone, location, and notification
    permissions, asked about once and remembered.
-7. **Next:** passwords through the freedesktop Secret Service and
-   the import UI.
-8. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
+7. **Done:** passwords in the desktop's Secret Service,
+   as `app.search.Linux` items: the Mac app's own forms script
+   watches sign-ins, a taken sign-in is offered once (Never is
+   remembered per site), kept passwords fill empty sign-in boxes
+   site-wide, HTTP challenges are answered from the cache, and
+   Settings › Privacy carries the switches and the Passwords
+   window (list, copy, forget, add).
+8. **Next:** the import UI.
+9. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
 

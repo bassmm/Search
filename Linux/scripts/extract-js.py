@@ -112,3 +112,9 @@ sheets = triple_quoted(curtain, "static let sheets")
 write("veil-sheets.js", sheets)
 picker = triple_quoted(curtain, "static let picker").replace("\\(sheets)", sheets)
 write("veil-picker.js", picker)
+
+# The forms script: sign-in detection and filling, as Forms.swift
+# holds it. It posts to the "officeForms" script message handler and
+# answers fill/hasPassword calls from the browser, like the Mac.
+forms = (ROOT / "Sources" / "Search" / "Forms.swift").read_text(encoding="utf-8")
+write("forms-script.js", triple_quoted(forms, "static let script"))

@@ -34,12 +34,49 @@ use webkit6::{
     UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebView,
 };
 
+mod passwords;
+
 const APP_ID: &str = "app.search.Linux";
 const FILTER_ID: &str = "search-starter-v1";
 
 fn home_url() -> String {
     // Lets the screenshot script and headless runs pick the first page.
     std::env::var("SEARCH_LINUX_HOME_URL").unwrap_or_else(|_| "about:blank".to_string())
+}
+
+/// A name and password the page has just sent, held until it is
+/// known whether the sign-in took.
+struct SentSignIn {
+    host: String,
+    user: String,
+    password: String,
+    at_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|age| age.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A string as a JavaScript literal, for values handed to a page.
+fn js_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 struct TabState {
@@ -58,6 +95,12 @@ struct TabState {
     // The last load failed on its certificate, so the lock shows
     // the site as not secure.
     tls_bad: bool,
+    // A sign-in the page just sent, held until the next page
+    // judges it (see settle_sign_in).
+    sent: Option<SentSignIn>,
+    // The name a first step sent with, site and when: the name a
+    // password-only second step is saved under.
+    named: Option<(String, String, u64)>,
     veil_sheet: Option<UserStyleSheet>,
     url: String,
     title: String,
@@ -97,6 +140,11 @@ struct State {
     prefs_path: PathBuf,
     settings_window: Mutex<Option<gtk4::Window>>,
     downloads: Mutex<DownloadStore>,
+    // Kept passwords read this run, so an HTTP challenge can be
+    // answered at once and a sign-in filled without asking the
+    // keyring again. Secrets only, held in memory.
+    passwords_cache: Mutex<Vec<(search_core::passwords::Kept, String)>>,
+    passwords_warmed: Mutex<bool>,
     downloads_path: PathBuf,
     recent_closed: Mutex<Vec<search_core::session::Entry>>,
     bookmarks_bar: GtkBox,
@@ -514,6 +562,24 @@ fn add_tab(
             veil_message(&state_msg, &id_msg, value);
         });
     }
+    // The Mac app's forms script, watching sign-ins: what was
+    // sent, whether the boxes are still there, and filling.
+    if let Some(manager) = web.user_content_manager() {
+        manager.register_script_message_handler("officeForms", None);
+        let forms = UserScript::new(
+            search_core::passwords::FORMS_JS,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        );
+        manager.add_script(&forms);
+        let state_msg = state.clone();
+        let id_msg = id.clone();
+        manager.connect_script_message_received(Some("officeForms"), move |_, value| {
+            forms_message(&state_msg, &id_msg, value);
+        });
+    }
 
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
@@ -648,6 +714,39 @@ fn add_tab(
                 }
                 record_history(&state, &id_load);
                 save_session(&state);
+                settle_sign_in(&state, &id_load);
+                if let Ok(pair) = std::env::var("SEARCH_LINUX_TEST_PASSWORD") {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static SEEDED: AtomicBool = AtomicBool::new(false);
+                    if !SEEDED.swap(true, Ordering::Relaxed) {
+                        if let (Some((user, pass)), Some(host)) = (
+                            pair.split_once(':'),
+                            search_core::prefs::host_of(&page_url),
+                        ) {
+                            let state_seed = state.clone();
+                            let id_seed = id_load.clone();
+                            let (user, pass, host) = (user.to_string(), pass.to_string(), host);
+                            gtk4::glib::MainContext::default().spawn_local(async move {
+                                match passwords::SecretStore::open().await {
+                                    Some(store) => {
+                                        if let Err(error) = store.save(&host, &user, &pass).await {
+                                            eprintln!("passwords test seed: save failed: {error}");
+                                        }
+                                    }
+                                    None => eprintln!("passwords test seed: no store"),
+                                }
+                                // Let the page settle (a restored
+                                // tab can load twice) before filling.
+                                let state_fill = state_seed.clone();
+                                let id_fill = id_seed.clone();
+                                gtk4::glib::timeout_add_local_once(
+                                    std::time::Duration::from_millis(2500),
+                                    move || found_sign_in(&state_fill, &id_fill),
+                                );
+                            });
+                        }
+                    }
+                }
                 if let Ok(which) = std::env::var("SEARCH_LINUX_SHOW_CARD") {
                     let page = match which.as_str() {
                         "security" => CardPage::Security,
@@ -831,6 +930,110 @@ fn add_tab(
             false
         });
     }
+    {
+        // A form on its way out: let the script say what is in
+        // its boxes before the page goes.
+        web.connect_decide_policy(move |web, decision, kind| {
+            if kind == webkit6::PolicyDecisionType::NavigationAction {
+                if let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() {
+                    if let Some(mut action) = nav.navigation_action() {
+                        if action.navigation_type() == webkit6::NavigationType::FormSubmitted {
+                            web.evaluate_javascript(
+                                "window.__officeForms && window.__officeForms.sent && window.__officeForms.sent();",
+                                None,
+                                None,
+                                None::<&gtk4::gio::Cancellable>,
+                                |_| {},
+                            );
+                        }
+                    }
+                }
+            }
+            false
+        });
+    }
+    {
+        // HTTP authentication: a password read this run answers
+        // at once. Otherwise WebKit asks as usual, the cache is
+        // warmed for next time, and what was given may be kept.
+        let state_auth = state.clone();
+        let id_auth = id.clone();
+        web.connect_authenticate(move |_, request| {
+            let state = state_auth.clone();
+            let id = id_auth.clone();
+            let host = request.host().map(|text| text.to_string()).unwrap_or_default();
+            let hint = request
+                .proposed_credential()
+                .map(|mut credential| credential.username().map(|text| text.to_string()).unwrap_or_default())
+                .unwrap_or_default();
+            let cached = {
+                let cache = state.passwords_cache.lock().unwrap();
+                let kept: Vec<search_core::passwords::Kept> =
+                    cache.iter().map(|(item, _)| item.clone()).collect();
+                search_core::passwords::pick(&kept, &host, &hint).map(|picked| {
+                    let secret = cache
+                        .iter()
+                        .find(|(item, _)| item == picked)
+                        .map(|(_, secret)| secret.clone())
+                        .unwrap_or_default();
+                    (picked.user.clone(), secret)
+                })
+            };
+            if let Some((user, secret)) = cached {
+                if !secret.is_empty() {
+                    let credential = webkit6::Credential::new(
+                        &user,
+                        &secret,
+                        webkit6::CredentialPersistence::None,
+                    );
+                    request.authenticate(Some(&credential));
+                    return true;
+                }
+            }
+            request.set_can_save_credentials(true);
+            let state_capture = state.clone();
+            let id_capture = id.clone();
+            request.connect_authenticated(move |request, credential| {
+                let mut credential = credential.clone();
+                let (user, password) = (
+                    credential.username().map(|text| text.to_string()),
+                    credential.password().map(|text| text.to_string()),
+                );
+                let (Some(user), Some(password)) = (user, password) else {
+                    return;
+                };
+                if password.is_empty() {
+                    return;
+                }
+                let private = {
+                    let tabs = state_capture.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id_capture)
+                        .map(|tab| tab.private)
+                        .unwrap_or(false)
+                };
+                if private {
+                    return;
+                }
+                let host = request.host().map(|text| text.to_string()).unwrap_or_default();
+                if host.is_empty() {
+                    return;
+                }
+                offer_save(
+                    &state_capture,
+                    &id_capture,
+                    SentSignIn {
+                        host: bare_host(&host),
+                        user,
+                        password,
+                        at_ms: now_ms(),
+                    },
+                );
+            });
+            warm_password_cache(&state_auth);
+            false
+        });
+    }
 
     state.stack.add_named(&web, Some(&id));
     state.list.append(&row);
@@ -845,6 +1048,8 @@ fn add_tab(
         reading: false,
         picking: false,
         tls_bad: false,
+        sent: None,
+        named: None,
         veil_sheet: None,
         url: url.to_string(),
         title: title.to_string(),
@@ -970,6 +1175,35 @@ fn set_blocker_enabled(state: &Shared, enabled: bool) {
             }
         }
     }
+}
+
+/// One labelled switch row in a settings card, writing through
+/// to the preferences.
+fn settings_toggle_row(
+    card: &GtkBox,
+    text: &str,
+    initial: bool,
+    state: &Shared,
+    apply: fn(&mut Prefs, bool),
+) {
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let label = Label::new(Some(text));
+    label.set_hexpand(true);
+    label.set_xalign(0.0);
+    let switch = gtk4::Switch::new();
+    switch.set_active(initial);
+    row.append(&label);
+    row.append(&switch);
+    card.append(&row);
+    let state = state.clone();
+    switch.connect_state_set(move |_, on| {
+        {
+            let mut prefs = state.prefs.lock().unwrap();
+            apply(&mut prefs, on);
+            prefs.save(&state.prefs_path);
+        }
+        Propagation::Proceed
+    });
 }
 
 fn settings_page(title: &str, caption: &str) -> GtkBox {
@@ -1170,6 +1404,36 @@ fn open_settings(state: &Shared) {
     note.set_xalign(0.0);
     note.set_wrap(true);
     card.append(&note);
+    {
+        let prefs = state.prefs.lock().unwrap();
+        let (offer, fill, notifications) =
+            (prefs.passwords_offer, prefs.passwords_fill, prefs.site_notifications);
+        drop(prefs);
+        settings_toggle_row(&card, "Offer to save passwords", offer, state, |prefs, on| {
+            prefs.passwords_offer = on;
+        });
+        settings_toggle_row(&card, "Fill saved passwords", fill, state, |prefs, on| {
+            prefs.passwords_fill = on;
+        });
+        settings_toggle_row(
+            &card,
+            "Let sites show notifications",
+            notifications,
+            state,
+            |prefs, on| {
+                prefs.site_notifications = on;
+            },
+        );
+    }
+    let passwords_button = Button::with_label("Passwords…");
+    passwords_button.add_css_class("search-door");
+    passwords_button.set_halign(gtk4::Align::Start);
+    passwords_button.set_tooltip_text(Some("Passwords kept by Search"));
+    {
+        let state = state.clone();
+        passwords_button.connect_clicked(move |_| open_passwords(&state));
+    }
+    card.append(&passwords_button);
     privacy.append(&card);
     stack.add_named(&privacy, Some("privacy"));
     {
@@ -1684,6 +1948,603 @@ fn stored_panel_widgets(
     Some((popover, list_box?, search_entry?))
 }
 
+/// The host as the Mac keeps it: lower-cased, without its www.
+fn bare_host(host: &str) -> String {
+    let host = host.to_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
+fn cache_insert(state: &Shared, kept: search_core::passwords::Kept, secret: String) {
+    let mut cache = state.passwords_cache.lock().unwrap();
+    cache.retain(|(item, _)| *item != kept);
+    cache.push((kept, secret));
+}
+
+/// Read every kept password once per run, after something has
+/// already proved the user to the keyring (a fill, the panel, or
+/// an HTTP challenge), so later challenges answer at once.
+fn warm_password_cache(state: &Shared) {
+    {
+        let mut warmed = state.passwords_warmed.lock().unwrap();
+        if *warmed {
+            return;
+        }
+        *warmed = true;
+    }
+    let state = state.clone();
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        let Some(store) = passwords::SecretStore::open().await else {
+            return;
+        };
+        for (path, kept) in store.list().await {
+            if let Ok(secret) = store.secret(&path).await {
+                cache_insert(&state, kept, secret);
+            }
+        }
+    });
+}
+
+/// What the forms script said: a sign-in sent, a first step's
+/// name, the boxes gone, or a sign-in found waiting.
+fn forms_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value) {
+    match js_string(value, "kind").as_str() {
+        "submit" => {
+            sent_sign_in(
+                state,
+                tab_id,
+                &js_string(value, "user"),
+                &js_string(value, "password"),
+            );
+        }
+        "name" => {
+            let user = js_string(value, "user");
+            let host = {
+                let tabs = state.tabs.lock().unwrap();
+                tabs.iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| search_core::prefs::host_of(&tab.url))
+            };
+            if let (Some(host), false) = (host, user.is_empty()) {
+                let mut tabs = state.tabs.lock().unwrap();
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.named = Some((search_core::passwords::site_of(&host), user, now_ms()));
+                }
+            }
+        }
+        "settled" => settle_later(state, tab_id),
+        "form" => found_sign_in(state, tab_id),
+        _ => {}
+    }
+}
+
+fn sent_sign_in(state: &Shared, tab_id: &str, user: &str, password: &str) {
+    if password.is_empty() {
+        return;
+    }
+    // The host now, while the page is still the sign-in page.
+    let (host, named_user) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let host = search_core::prefs::host_of(&tab.url);
+        let named = tab
+            .named
+            .as_ref()
+            .and_then(|(site, name, at)| {
+                (now_ms() - *at < 300_000 && host.as_deref().map(search_core::passwords::site_of) == Some(site.clone()))
+                    .then(|| name.clone())
+            })
+            .unwrap_or_default();
+        (host, named)
+    };
+    let Some(host) = host else { return };
+    let user = if user.is_empty() { named_user } else { user.to_string() };
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.sent = Some(SentSignIn {
+            host: bare_host(&host),
+            user,
+            password: password.to_string(),
+            at_ms: now_ms(),
+        });
+    }
+}
+
+/// The boxes went away without a new page: judge it a moment
+/// later, as the Mac does, once a refused sign-in would have put
+/// its form back.
+fn settle_later(state: &Shared, tab_id: &str) {
+    let stamp = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter().find(|tab| tab.id == tab_id).and_then(|tab| tab.sent.as_ref().map(|sent| sent.at_ms))
+    };
+    let Some(stamp) = stamp else { return };
+    let state = state.clone();
+    let tab_id = tab_id.to_string();
+    gtk4::glib::timeout_add_local_once(
+        std::time::Duration::from_millis(1500),
+        move || {
+            let still = {
+                let tabs = state.tabs.lock().unwrap();
+                tabs.iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.sent.as_ref().map(|sent| sent.at_ms))
+            };
+            if still == Some(stamp) {
+                settle_sign_in(&state, &tab_id);
+            }
+        },
+    );
+}
+
+/// The page has moved on. If a password went out recently and
+/// there is no longer a box for it, that is a sign-in that took,
+/// worth offering to keep.
+fn settle_sign_in(state: &Shared, tab_id: &str) {
+    let (web, pending, private) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.web.clone(), tab.sent.as_ref().map(|sent| (sent.host.clone(), sent.user.clone(), sent.password.clone(), sent.at_ms)), tab.private)
+    };
+    let Some((host, user, password, at_ms)) = pending else {
+        return;
+    };
+    let fresh = now_ms() - at_ms < 45_000;
+    if !fresh || private {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.sent = None;
+        }
+        return;
+    }
+    let state_eval = state.clone();
+    let tab_id_eval = tab_id.to_string();
+    web.evaluate_javascript(
+        "!!(window.__officeForms && window.__officeForms.hasPassword())",
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let still_there = result
+                .map(|value| value.to_string() == "true")
+                .unwrap_or(false);
+            if still_there {
+                // Refused, or a second step: judge again shortly.
+                let state_again = state_eval.clone();
+                let tab_again = tab_id_eval.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(3000),
+                    move || settle_sign_in(&state_again, &tab_again),
+                );
+                return;
+            }
+            {
+                let mut tabs = state_eval.tabs.lock().unwrap();
+                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id_eval) {
+                    tab.sent = None;
+                }
+            }
+            offer_save(
+                &state_eval,
+                &tab_id_eval,
+                SentSignIn {
+                    host,
+                    user,
+                    password,
+                    at_ms,
+                },
+            );
+        },
+    );
+}
+
+/// "Save this password?" — unless it is already kept, was refused
+/// with Never for this site, or passwords are off in Settings.
+fn offer_save(state: &Shared, tab_id: &str, sent: SentSignIn) {
+    let site = search_core::passwords::site_of(&sent.host);
+    {
+        let prefs = state.prefs.lock().unwrap();
+        if !prefs.passwords_offer
+            || prefs.password_never.iter().any(|never| never == &site)
+        {
+            return;
+        }
+    }
+    let state_ask = state.clone();
+    let sent_ask = SentSignIn {
+        host: sent.host.clone(),
+        user: sent.user.clone(),
+        password: sent.password.clone(),
+        at_ms: sent.at_ms,
+    };
+    let tab_id = tab_id.to_string();
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        let Some(store) = passwords::SecretStore::open().await else {
+            eprintln!("passwords: offer for {} dropped, no Secret Service", sent_ask.host);
+            return;
+        };
+        if store
+            .same_password(&sent_ask.host, &sent_ask.user, &sent_ask.password)
+            .await
+        {
+            return;
+        }
+        let dialog = gtk4::AlertDialog::builder().build();
+        let who = if sent_ask.user.is_empty() {
+            sent_ask.host.clone()
+        } else {
+            format!("{} for {}", sent_ask.host, sent_ask.user)
+        };
+        dialog.set_message(&format!("Save this password for {who}?"));
+        dialog.set_detail("Kept in your desktop's password storage, under Search.");
+        dialog.set_buttons(&["Never for This Site", "Not Now", "Save"]);
+        dialog.set_cancel_button(1);
+        dialog.set_default_button(2);
+        let choice = dialog.choose_future(Some(&state_ask.window)).await;
+        match choice {
+            Ok(2) => {
+                let kept = search_core::passwords::Kept {
+                    server: sent_ask.host.clone(),
+                    user: sent_ask.user.clone(),
+                    created: (now_ms() / 1000) as i64,
+                };
+                match store.save(&sent_ask.host, &sent_ask.user, &sent_ask.password).await {
+                    Ok(()) => {
+                        cache_insert(&state_ask, kept, sent_ask.password.clone());
+                        let _ = tab_id;
+                    }
+                    Err(error) => eprintln!("passwords: save failed: {error}"),
+                }
+            }
+            Ok(0) => {
+                let mut prefs = state_ask.prefs.lock().unwrap();
+                if !prefs.password_never.contains(&site) {
+                    prefs.password_never.push(site.clone());
+                }
+                prefs.save(&state_ask.prefs_path);
+            }
+            _ => {}
+        }
+    });
+}
+
+/// The sign-in box's name as it stands, and whether its password
+/// box is still empty: what the fill decision is made from.
+const PREAD_JS: &str = "(function(){var p=document.querySelector('input[type=\"password\"],input[autocomplete~=\"current-password\" i]');if(!p)return '{}';var f=p.form||document;var ins=f.querySelectorAll('input');var user='';for(var i=0;i<ins.length;i++){var b=ins[i];if(b===p)break;var t=(b.type||'text').toLowerCase();if(['text','email','tel',''].indexOf(t)>=0&&(b.getAttribute('autocomplete')||'').toLowerCase().indexOf('new-password')<0)user=b.value;}return JSON.stringify({user:user,passEmpty:!p.value});})()";
+
+fn found_sign_in(state: &Shared, tab_id: &str) {
+    if !state.prefs.lock().unwrap().passwords_fill {
+        return;
+    }
+    let (web, host) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.web.clone(), search_core::prefs::host_of(&tab.url))
+    };
+    let Some(host) = host else { return };
+    let state_fill = state.clone();
+    let tab_id_fill = tab_id.to_string();
+    web.evaluate_javascript(
+        PREAD_JS,
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let text = result.map(|value| value.to_string()).unwrap_or_default();
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let user_hint = parsed["user"].as_str().unwrap_or("").to_string();
+            if parsed["passEmpty"].as_bool() != Some(true) {
+                return;
+            }
+            let state = state_fill.clone();
+            let tab_id = tab_id_fill.clone();
+            gtk4::glib::MainContext::default().spawn_local(async move {
+                let Some(store) = passwords::SecretStore::open().await else {
+                    return;
+                };
+                let list = store.list().await;
+                let kept: Vec<search_core::passwords::Kept> =
+                    list.iter().map(|(_, item)| item.clone()).collect();
+                let Some(picked) = search_core::passwords::pick(&kept, &host, &user_hint) else {
+                    return;
+                };
+                let picked = picked.clone();
+                let item = list
+                    .iter()
+                    .find(|(_, item)| *item == picked)
+                    .map(|(path, _)| path.clone());
+                let Some(item) = item else { return };
+                let Ok(secret) = store.secret(&item).await else {
+                    eprintln!("passwords fill: secret unreadable for {}", picked.user);
+                    return;
+                };
+                cache_insert(&state, picked.clone(), secret.clone());
+                if let Some(web) = tab_web(&state, &tab_id) {
+                    let script = format!(
+                        "window.__officeForms && window.__officeForms.fill({}, {});",
+                        js_literal(&picked.user),
+                        js_literal(&secret)
+                    );
+                    web.evaluate_javascript(
+                        &script,
+                        None,
+                        None,
+                        None::<&gtk4::gio::Cancellable>,
+                        |_| {},
+                    );
+                }
+            });
+        },
+    );
+}
+
+/// The Passwords window: every kept password by site, as the
+/// Mac's panel draws it. A password is read only when copied,
+/// which is when the keyring proves who is asking.
+fn open_passwords(state: &Shared) {
+    let window = gtk4::Window::new();
+    window.set_title(Some("Passwords"));
+    window.set_default_size(520, 480);
+    window.set_transient_for(Some(&state.window));
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
+    let title = Label::new(Some("Passwords"));
+    title.add_css_class("search-settings-title");
+    title.set_xalign(0.0);
+    content.append(&title);
+    let hunt = Entry::new();
+    hunt.add_css_class("search-entry");
+    hunt.set_placeholder_text(Some("Search sites and accounts"));
+    content.append(&hunt);
+    let list = GtkBox::new(Orientation::Vertical, 2);
+    let scroller = ScrolledWindow::new();
+    scroller.set_child(Some(&list));
+    scroller.set_vexpand(true);
+    scroller.set_min_content_height(220);
+    content.append(&scroller);
+    let add_row = GtkBox::new(Orientation::Horizontal, 6);
+    let site_entry = Entry::new();
+    site_entry.add_css_class("search-entry");
+    site_entry.set_placeholder_text(Some("Site"));
+    site_entry.set_hexpand(true);
+    let user_entry = Entry::new();
+    user_entry.add_css_class("search-entry");
+    user_entry.set_placeholder_text(Some("Username"));
+    user_entry.set_hexpand(true);
+    let pass_entry = Entry::new();
+    pass_entry.add_css_class("search-entry");
+    pass_entry.set_placeholder_text(Some("Password"));
+    pass_entry.set_hexpand(true);
+    pass_entry.set_visibility(false);
+    let add_button = Button::with_label("Add");
+    add_button.add_css_class("search-door");
+    add_row.append(&site_entry);
+    add_row.append(&user_entry);
+    add_row.append(&pass_entry);
+    add_row.append(&add_button);
+    content.append(&add_row);
+    let count = Label::new(None);
+    count.add_css_class("search-panel-caption");
+    count.set_xalign(0.0);
+    content.append(&count);
+    let note = Label::new(Some(
+        "Kept in your desktop's password storage (the Secret Service), under Search. Bringing passwords in from another browser comes with the import step.",
+    ));
+    note.add_css_class("search-settings-caption");
+    note.set_xalign(0.0);
+    note.set_wrap(true);
+    content.append(&note);
+    window.set_child(Some(&content));
+
+    let state_list = state.clone();
+    let list_rows = list.clone();
+    let count_label = count.clone();
+    let hunt_for_list = hunt.clone();
+    refresh_password_list(&state_list, &list_rows, &count_label, &hunt_for_list.text());
+    {
+        let state_hunt = state.clone();
+        let list_hunt = list.clone();
+        let count_hunt = count.clone();
+        hunt.connect_changed(move |entry| {
+            refresh_password_list(&state_hunt, &list_hunt, &count_hunt, &entry.text());
+        });
+    }
+    {
+        let state_add = state.clone();
+        let list_add = list.clone();
+        let count_add = count.clone();
+        let hunt_add = hunt.clone();
+        add_button.connect_clicked(move |_| {
+            let site_text = site_entry.text().to_string();
+            let user = user_entry.text().to_string();
+            let password = pass_entry.text().to_string();
+            let host = search_core::prefs::host_of(&site_text)
+                .unwrap_or_else(|| bare_host(site_text.trim()));
+            if host.is_empty() || password.is_empty() {
+                return;
+            }
+            site_entry.set_text("");
+            user_entry.set_text("");
+            pass_entry.set_text("");
+            let state_save = state_add.clone();
+            let list_save = list_add.clone();
+            let count_save = count_add.clone();
+            let hunt_save = hunt_add.clone();
+            gtk4::glib::MainContext::default().spawn_local(async move {
+                if let Some(store) = passwords::SecretStore::open().await {
+                    if store.save(&host, &user, &password).await.is_ok() {
+                        cache_insert(
+                            &state_save,
+                            search_core::passwords::Kept {
+                                server: host,
+                                user,
+                                created: (now_ms() / 1000) as i64,
+                            },
+                            password,
+                        );
+                    }
+                }
+                refresh_password_list(&state_save, &list_save, &count_save, &hunt_save.text());
+            });
+        });
+    }
+    window.present();
+}
+
+fn refresh_password_list(state: &Shared, list: &GtkBox, count: &Label, needle: &str) {
+    let needle = needle.to_lowercase();
+    let state = state.clone();
+    let list = list.clone();
+    let count = count.clone();
+    gtk4::glib::MainContext::default().spawn_local(async move {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        let Some(store) = passwords::SecretStore::open().await else {
+            let note = Label::new(Some(
+                "No password storage is available on this desktop. Search uses the freedesktop Secret Service (GNOME Keyring, KWallet, or similar).",
+            ));
+            note.add_css_class("search-settings-caption");
+            note.set_wrap(true);
+            note.set_xalign(0.0);
+            list.append(&note);
+            count.set_text("");
+            return;
+        };
+        let stored = store.list().await;
+        warm_password_cache(&state);
+        let shown: Vec<&passwords::Stored> = stored
+            .iter()
+            .filter(|(_, item)| {
+                needle.is_empty()
+                    || item.server.to_lowercase().contains(&needle)
+                    || item.user.to_lowercase().contains(&needle)
+            })
+            .collect();
+        if shown.is_empty() {
+            let note = Label::new(Some(if stored.is_empty() {
+                "Nothing kept yet. Sign in somewhere and say yes, or add one above."
+            } else {
+                "Nothing matches."
+            }));
+            note.add_css_class("search-settings-caption");
+            note.set_xalign(0.0);
+            list.append(&note);
+        }
+        let mut servers: Vec<String> = shown.iter().map(|(_, item)| item.server.clone()).collect();
+        servers.sort();
+        servers.dedup();
+        for server in &servers {
+            let header = card_header(server);
+            header.set_margin_top(6);
+            list.append(&header);
+            for (path, item) in shown.iter().filter(|(_, item)| &item.server == server) {
+                let row = GtkBox::new(Orientation::Horizontal, 6);
+                row.set_margin_start(10);
+                let user_label = Label::new(Some(if item.user.is_empty() {
+                    "(no username)"
+                } else {
+                    &item.user
+                }));
+                user_label.add_css_class("search-card-rowlabel");
+                user_label.set_xalign(0.0);
+                user_label.set_hexpand(true);
+                user_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                row.append(&user_label);
+                let copy = Button::with_label("Copy");
+                copy.add_css_class("search-door");
+                {
+                    let state_copy = state.clone();
+                    let path_copy = path.clone();
+                    copy.connect_clicked(move |_| {
+                        let state_secret = state_copy.clone();
+                        let path_secret = path_copy.clone();
+                        gtk4::glib::MainContext::default().spawn_local(async move {
+                            if let Some(store) = passwords::SecretStore::open().await {
+                                if let Ok(secret) = store.secret(&path_secret).await {
+                                    copy_text(&secret);
+                                    let copied = secret.clone();
+                                    gtk4::glib::timeout_add_local_once(
+                                        std::time::Duration::from_secs(90),
+                                        move || {
+                                            if let Some(display) = gtk4::gdk::Display::default() {
+                                                let clipboard = display.clipboard();
+                                                clipboard.set_text("");
+                                                let _ = copied;
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                            let _ = &state_secret;
+                        });
+                    });
+                }
+                let forget = Button::with_label("Forget");
+                forget.add_css_class("search-door");
+                {
+                    let state_forget = state.clone();
+                    let path_forget = path.clone();
+                    let list_forget = list.clone();
+                    let count_forget = count.clone();
+                    forget.connect_clicked(move |_| {
+                        let dialog = gtk4::AlertDialog::builder().build();
+                        dialog.set_message("Remove this password?");
+                        dialog.set_detail("It is taken out of your password storage. This can't be undone.");
+                        dialog.set_buttons(&["Cancel", "Remove"]);
+                        dialog.set_cancel_button(0);
+                        dialog.set_default_button(0);
+                        let state_forget = state_forget.clone();
+                        let path_forget = path_forget.clone();
+                        let list_forget = list_forget.clone();
+                        let count_forget = count_forget.clone();
+                        let parent = state_forget.window.clone();
+                        dialog.choose(
+                            Some(&parent),
+                            None::<&gtk4::gio::Cancellable>,
+                            move |result| {
+                                if result != Ok(1) {
+                                    return;
+                                }
+                                let state_done = state_forget.clone();
+                                let list_done = list_forget.clone();
+                                let count_done = count_forget.clone();
+                                let path_done = path_forget.clone();
+                                gtk4::glib::MainContext::default().spawn_local(async move {
+                                    if let Some(store) = passwords::SecretStore::open().await {
+                                        let _ = store.forget(&path_done).await;
+                                    }
+                                    refresh_password_list(&state_done, &list_done, &count_done, "");
+                                });
+                            },
+                        );
+                    });
+                }
+                row.append(&copy);
+                row.append(&forget);
+                list.append(&row);
+            }
+        }
+        let total = stored.len();
+        count.set_text(&format!(
+            "{}",
+            if total == 1 {
+                "1 password".to_string()
+            } else {
+                format!("{total} passwords")
+            }
+        ));
+    });
+}
+
 fn copy_text(text: &str) {
     if let Some(display) = gtk4::gdk::Display::default() {
         display.clipboard().set_text(text);
@@ -2057,7 +2918,7 @@ fn wrapped_note(text: &str) -> GtkBox {
     column.set_margin_start(10);
     column.set_margin_end(10);
     let mut line = String::new();
-    let mut flush = |line: &mut String, column: &GtkBox| {
+    let flush = |line: &mut String, column: &GtkBox| {
         if line.is_empty() {
             return;
         }
@@ -2915,6 +3776,8 @@ fn build_ui(app: &Application) {
             &search_core::paths::downloads_file(),
         )),
         downloads_path: search_core::paths::downloads_file(),
+        passwords_cache: Mutex::new(Vec::new()),
+        passwords_warmed: Mutex::new(false),
         recent_closed: Mutex::new(Vec::new()),
         bookmarks_bar,
         panels: Mutex::new(Panels::default()),
@@ -3238,6 +4101,9 @@ fn build_ui(app: &Application) {
     // Screenshot runs open Settings on the front window.
     if std::env::var_os("SEARCH_LINUX_OPEN_SETTINGS").is_some() {
         open_settings(&state);
+    }
+    if std::env::var_os("SEARCH_LINUX_SHOW_PASSWORDS").is_some() {
+        open_passwords(&state);
     }
     if std::env::var_os("SEARCH_LINUX_SHOW_ADDRESS").is_some() {
         state.pill.set_visible(true);

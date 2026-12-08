@@ -47,6 +47,17 @@ pub struct Prefs {
     /// (Settings › Privacy on the Mac).
     #[serde(default = "default_true")]
     pub site_notifications: bool,
+    /// Whether a sign-in that took is offered a kept password
+    /// (Settings › Passwords on the Mac).
+    #[serde(default = "default_true")]
+    pub passwords_offer: bool,
+    /// Whether kept passwords fill sign-in boxes.
+    #[serde(default = "default_true")]
+    pub passwords_fill: bool,
+    /// Sites (registrable domains) whose save offer was refused
+    /// with Never, so it is not made again.
+    #[serde(default)]
+    pub password_never: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -66,6 +77,9 @@ impl Default for Prefs {
             autoplay: Default::default(),
             zoom: Default::default(),
             site_notifications: true,
+            passwords_offer: true,
+            passwords_fill: true,
+            password_never: Vec::new(),
         }
     }
 }
@@ -215,6 +229,9 @@ mod tests {
             autoplay: Default::default(),
             zoom: Default::default(),
             site_notifications: true,
+            passwords_offer: true,
+            passwords_fill: true,
+            password_never: Vec::new(),
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);
