@@ -6178,6 +6178,7 @@ fn build_ui(app: &Application) {
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
     });
+    SHARED.with(|shared| *shared.borrow_mut() = Some(state.clone()));
 
     {
         let state = state.clone();
@@ -6660,9 +6661,39 @@ fn build_ui(app: &Application) {
     }
 }
 
+thread_local! {
+    /// The running app's state, for the open-files handler: the
+    /// window is built once, on this thread, and kept here.
+    static SHARED: std::cell::RefCell<Option<Shared>> = const { std::cell::RefCell::new(None) };
+}
+
+fn shared_state() -> Option<Shared> {
+    SHARED.with(|state| state.borrow().clone())
+}
+
 fn main() {
-    let app = Application::new(Some(APP_ID), gtk4::gio::ApplicationFlags::default());
-    app.connect_activate(build_ui);
+    let app = Application::new(
+        Some(APP_ID),
+        gtk4::gio::ApplicationFlags::HANDLES_OPEN,
+    );
+    app.connect_activate(|app| {
+        if app.windows().is_empty() {
+            build_ui(app);
+        }
+    });
+    app.connect_open(|app, files, _hint| {
+        if app.windows().is_empty() {
+            build_ui(app);
+        }
+        if let Some(state) = shared_state() {
+            for file in files {
+                let uri = file.uri();
+                if !uri.is_empty() {
+                    add_tab(&state, &uri, "", false, true);
+                }
+            }
+        }
+    });
     app.run();
 }
 
