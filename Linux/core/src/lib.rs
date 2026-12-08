@@ -6,4 +6,9 @@
 //! pass on both sides.
 
 pub mod address;
+pub mod bookmarks;
+pub mod history;
+pub mod paths;
 pub mod registrable;
+pub mod session;
+pub mod shield;

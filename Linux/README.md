@@ -41,7 +41,13 @@ is why the scripts point Cargo at `~/.cache/search-linux-target`.
 
 ```sh
 bash scripts/shot.sh https://example.com shot.png
+bash scripts/shot-restore.sh https://example.com shot-restore.png
+bash scripts/check-runtime.sh
 ```
+
+`shot-restore.sh` proves session restore across two runs.
+`check-runtime.sh` shows the app log and the files a run writes:
+session, history, and the compiled content filter.
 
 This runs the app on a virtual X display and writes a PNG of the
 window. It forces the X11 backend because WSLg otherwise claims the
@@ -49,14 +55,17 @@ window on its own Wayland socket.
 
 ## Milestones
 
-1. **Now:** window, tabs, address field, back, forward, reload,
-   `Ctrl+L`, `Ctrl+T`, and `Ctrl+W`. Core logic ports land with their
-   translated tests first.
-2. **Next:** session restore on disk, history, bookmarks, downloads,
-   find, private tabs, and the content blocker. WebKitGTK compiles the
-   same content-rule JSON as WebKit through its filter store.
-3. **Later:** passwords through the freedesktop Secret Service, settings,
-   and import from other browsers.
+1. **Done:** window, tabs, address field with completion, back,
+   forward, reload, `Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+D`, `Ctrl+F`,
+   and `Ctrl+Shift+N` for a private tab.
+2. **Done:** session restore on disk (restored tabs stay dormant until
+   first shown), history with address completion, bookmarks with the
+   Netscape file parser, downloads through the save dialog, find with
+   a match count, private tabs on ephemeral network sessions, and the
+   starter content blocker. WebKitGTK compiles the same content-rule
+   JSON as WebKit through its filter store.
+3. **Next:** settings, passwords through the freedesktop Secret
+   Service, and import from other browsers.
 4. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
