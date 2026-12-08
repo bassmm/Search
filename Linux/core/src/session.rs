@@ -16,7 +16,7 @@ use std::path::Path;
 pub const FIRST_SPACE_ID: &str = "00000000-0000-0000-0000-000000000001";
 
 /// One space: a named set of tabs with site data of its own.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceDef {
     pub id: String,
     pub name: String,
@@ -33,6 +33,10 @@ pub struct SpaceDef {
     /// "vivid". Empty (and anything unrecognised) is Subtle.
     #[serde(default)]
     pub strength: String,
+    /// The space's gradient, when it has one: kept beside
+    /// its colour, as on the Mac, and written only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<crate::design::SpaceGradient>,
 }
 
 impl SpaceDef {
@@ -43,6 +47,7 @@ impl SpaceDef {
             colour: 0,
             downloads: String::new(),
             strength: String::new(),
+            gradient: None,
         }
     }
 }
@@ -69,7 +74,7 @@ pub struct Entry {
     pub space: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shape {
     pub tabs: Vec<Entry>,
     pub active: usize,
@@ -245,6 +250,7 @@ mod tests {
                     colour: 1,
                     downloads: "/home/bassam/Downloads/Work".into(),
                     strength: "rich".into(),
+                    gradient: None,
                 },
             ],
             active_space: "work".into(),
@@ -255,6 +261,64 @@ mod tests {
     }
 
     #[test]
+    fn gradient_round_trips_beside_the_colour_and_is_omitted_when_absent() {
+        use crate::design::SpaceGradient;
+        let gradient = SpaceGradient {
+            colours: vec!["#4285F5".into(), "#F59E33".into(), "#9E66E6".into()],
+            angle: 45.0,
+            grain: true,
+        };
+        let shape = Shape {
+            tabs: Vec::new(),
+            active: 0,
+            recently_closed: Vec::new(),
+            spaces: vec![SpaceDef {
+                id: "studio".into(),
+                name: "Studio".into(),
+                colour: 3,
+                downloads: String::new(),
+                strength: String::new(),
+                gradient: Some(gradient.clone()),
+            }],
+            active_space: "studio".into(),
+        };
+        let text = serde_json::to_string(&shape).unwrap();
+        assert!(text.contains("\"gradient\""), "{text}");
+        let back: Shape = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.spaces[0].gradient, Some(gradient));
+        assert_eq!(back.spaces[0].colour, 3, "the colour is kept beside it");
+
+        // A list from before gradients writes back without the key.
+        let plain = Shape {
+            spaces: vec![SpaceDef::personal()],
+            ..Shape::default()
+        };
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("gradient"), "{text}");
+
+        // Missing fields take their defaults.
+        let partial: SpaceDef =
+            serde_json::from_str(r##"{"id":"x","name":"X","gradient":{"colours":["#4285F5","#F59E33"]}}"##)
+                .unwrap();
+        let gradient = partial.gradient.unwrap();
+        assert_eq!(gradient.angle, SpaceGradient::DEFAULT_ANGLE);
+        assert!(!gradient.grain);
+        assert!(gradient.usable());
+    }
+
+    fn damaged_gradient_never_costs_the_list() {
+        for damaged in ["5", r#""x""#, r#"{"colours":"red"}"#, r##"{"colours":["#12"],"angle":"wide"}"##, r#"{"colours":[1,2]}"#, "[]", "null"] {
+            let text = format!(
+                r#"{{"tabs":[],"active":0,"recently_closed":[],"spaces":[{{"id":"p","name":"Personal","colour":4,"gradient":{damaged}}}],"active_space":"p"}}"#
+            );
+            let shape: Shape = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{damaged}: {error}"));
+            assert_eq!(shape.spaces.len(), 1, "{damaged}");
+            assert_eq!(shape.spaces[0].colour, 4, "{damaged}");
+            let gradient = shape.spaces[0].gradient.clone();
+            assert!(gradient.map(|g| !g.usable()).unwrap_or(true), "{damaged}");
+        }
+    }
+
     fn corrupt_file_is_quarantined_not_overwritten() {
         let path = temp("corrupt");
         std::fs::write(&path, b"not json").unwrap();

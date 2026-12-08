@@ -8,6 +8,8 @@
 //! appearance blocks, so the window follows the system scheme live,
 //! the way the Mac app follows the Mac when Settings say "System".
 
+use serde::{Deserialize, Serialize};
+
 /// An sRGB colour, channels in 0.0 to 1.0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgb {
@@ -374,6 +376,66 @@ impl OkLab {
         (self.a * self.a + self.b * self.b).sqrt()
     }
 
+    /// "#RRGGBB" or "RRGGBB"; None for anything else, as on
+    /// the Mac.
+    pub fn from_hex(text: &str) -> Option<OkLab> {
+        let text = text.trim();
+        let text = text.strip_prefix('#').unwrap_or(text);
+        if text.len() != 6 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u32::from_str_radix(text, 16).ok()?;
+        Some(OkLab::from_rgb(Rgb::rgb(
+            ((value >> 16) & 0xFF) as f32 / 255.0,
+            ((value >> 8) & 0xFF) as f32 / 255.0,
+            (value & 0xFF) as f32 / 255.0,
+        )))
+    }
+
+    /// From lightness, chroma and hue in degrees, as the
+    /// Mac's swatches are picked.
+    pub fn from_lch(lightness: f32, chroma: f32, hue_degrees: f32) -> OkLab {
+        let h = hue_degrees.to_radians();
+        OkLab {
+            l: lightness,
+            a: chroma * h.cos(),
+            b: chroma * h.sin(),
+        }
+    }
+
+    pub fn hex(&self) -> String {
+        self.to_rgb().hex()
+    }
+
+    /// Between `self` and `other` at t: straight across OKLab
+    /// for the hue, with the chroma going evenly from one
+    /// end's to the other's, so the middle is no greyer than
+    /// the ends, as on the Mac.
+    pub fn mix(&self, other: OkLab, t: f32) -> OkLab {
+        let mut out = OkLab {
+            l: self.l + (other.l - self.l) * t,
+            a: self.a + (other.a - self.a) * t,
+            b: self.b + (other.b - self.b) * t,
+        };
+        let wanted = self.chroma() + (other.chroma() - self.chroma()) * t;
+        let has = out.chroma();
+        if has > 1e-4 {
+            out.a *= wanted / has;
+            out.b *= wanted / has;
+        }
+        out
+    }
+
+    /// Along a run of colours, evenly spaced, at t in 0...1.
+    pub fn along(colours: &[OkLab], t: f32) -> OkLab {
+        if colours.len() <= 1 {
+            return colours.first().copied().unwrap_or(OkLab { l: 0.7, a: 0.0, b: 0.0 });
+        }
+        let spot = t.clamp(0.0, 1.0) * (colours.len() - 1) as f32;
+        let at = (spot as usize).min(colours.len() - 2);
+        colours[at].mix(colours[at + 1], spot - at as f32)
+    }
+
     /// Held to the wash's band: lightness 0.56...0.80, chroma at
     /// most 0.20, as the Mac's `held` does.
     pub fn held(&self) -> OkLab {
@@ -459,6 +521,247 @@ pub fn stylesheet_with_wash_strength(dark: bool, colour: i32, strength: &str) ->
 
 pub fn stylesheet_with_wash(dark: bool, colour: i32) -> String {
     stylesheet_with_wash_strength(dark, colour, "subtle")
+}
+
+/// A toned colour over the frame ground at a strength: the
+/// flat wash's blend, used for every stop of a gradient too.
+fn blend_with_frame(wash: Rgb, strength: &str, dark: bool) -> String {
+    let alpha = wash_opacity(strength, dark);
+    let frame = Palette::FRAME.for_dark(dark);
+    let blend = |ground: f32, tone: f32| ground * (1.0 - alpha) + tone * alpha;
+    Rgb::rgb(
+        blend(frame.r, wash.r),
+        blend(frame.g, wash.g),
+        blend(frame.b, wash.b),
+    )
+    .hex()
+}
+
+/// A space's gradient: two or three colours instead of one,
+/// the way Arc and Ardia theme a space. Port of the Mac's
+/// `SpaceGradient`. Only for whoever wants one: a space
+/// without one is washed with its colour, or nothing,
+/// exactly as before. Removing it gives the space back its
+/// colour. The grain flag is kept beside the colours; Linux
+/// does not draw grain yet.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SpaceGradient {
+    /// The colours in the order they run, "#RRGGBB" in sRGB.
+    pub colours: Vec<String>,
+    /// The way it runs, in degrees as CSS has them: 0 up,
+    /// 90 right, 180 down.
+    pub angle: f64,
+    /// A faint, still grain over it.
+    pub grain: bool,
+}
+
+impl SpaceGradient {
+    pub const DEFAULT_ANGLE: f64 = 135.0;
+    /// The most colours drawn, as on the Mac.
+    pub const MOST: usize = 3;
+    /// Stops the CSS gradient is sampled at, as on the Mac.
+    pub const STOPS: usize = 24;
+
+    pub fn new(colours: Vec<String>) -> SpaceGradient {
+        SpaceGradient {
+            colours,
+            angle: Self::DEFAULT_ANGLE,
+            grain: false,
+        }
+    }
+
+    /// The colours as drawn: the first three that read, each
+    /// held to the wash's band.
+    pub fn drawn(&self) -> Vec<OkLab> {
+        self.colours
+            .iter()
+            .filter_map(|hex| OkLab::from_hex(hex))
+            .take(Self::MOST)
+            .map(|lab| lab.held())
+            .collect()
+    }
+
+    /// Two colours or more that read; otherwise the space's
+    /// colour stands.
+    pub fn usable(&self) -> bool {
+        self.drawn().len() >= 2
+    }
+
+    /// Its colours toned at a strength and mixed in OKLab at
+    /// `STOPS` stops, evenly spaced: what the gradient is
+    /// drawn with.
+    pub fn stops(&self, strength: &str, dark: bool) -> Vec<OkLab> {
+        let drawn = self.drawn();
+        if drawn.len() < 2 {
+            return Vec::new();
+        }
+        let toned: Vec<OkLab> = drawn.iter().map(|lab| wash_tone(*lab, strength, dark)).collect();
+        (0..Self::STOPS)
+            .map(|step| OkLab::along(&toned, step as f32 / (Self::STOPS - 1) as f32))
+            .collect()
+    }
+}
+
+/// Never fails: a gradient that doesn't read is no gradient,
+/// and the space keeps its colour. Failing here would fail
+/// the whole list of spaces, as on the Mac.
+impl<'de> Deserialize<'de> for SpaceGradient {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let none = SpaceGradient {
+            colours: Vec::new(),
+            angle: SpaceGradient::DEFAULT_ANGLE,
+            grain: false,
+        };
+        let Some(fields) = value.as_object() else {
+            return Ok(none);
+        };
+        let colours = fields
+            .get("colours")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let angle = fields
+            .get("angle")
+            .and_then(|value| value.as_f64())
+            .filter(|angle| angle.is_finite())
+            .unwrap_or(SpaceGradient::DEFAULT_ANGLE);
+        let grain = fields.get("grain").and_then(|value| value.as_bool()).unwrap_or(false);
+        Ok(SpaceGradient { colours, angle, grain })
+    }
+}
+
+fn format_angle(angle: f64) -> String {
+    if angle.fract() == 0.0 && angle.abs() < 1e15 {
+        format!("{}", angle as i64)
+    } else {
+        let text = format!("{angle:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// The CSS `linear-gradient(...)` a space's gradient is drawn
+/// with: its stops toned, blended over the frame ground at
+/// the strength, running at its angle across the window.
+/// None when the gradient does not read.
+pub fn gradient_css(gradient: &SpaceGradient, strength: &str, dark: bool) -> Option<String> {
+    let stops = gradient.stops(strength, dark);
+    if stops.is_empty() {
+        return None;
+    }
+    let angle = if gradient.angle.is_finite() {
+        gradient.angle
+    } else {
+        SpaceGradient::DEFAULT_ANGLE
+    };
+    let parts: Vec<String> = stops
+        .iter()
+        .enumerate()
+        .map(|(step, lab)| {
+            let pct = step as f64 / (stops.len() - 1) as f64 * 100.0;
+            format!("{} {pct:.2}%", blend_with_frame(lab.to_rgb(), strength, dark))
+        })
+        .collect();
+    Some(format!(
+        "linear-gradient({}deg, {})",
+        format_angle(angle),
+        parts.join(", ")
+    ))
+}
+
+/// The stylesheet for what a space wears: its gradient when
+/// it has a usable one — running across the whole window,
+/// the column and the helm transparent over it, so the
+/// colours carry on where they meet, as on the Mac — else
+/// its colour's wash, or nothing.
+pub fn stylesheet_with_look(
+    dark: bool,
+    colour: i32,
+    strength: &str,
+    gradient: Option<&SpaceGradient>,
+) -> String {
+    let base = stylesheet(dark);
+    if let Some(gradient) = gradient {
+        if let Some(css) = gradient_css(gradient, strength, dark) {
+            return format!(
+                "{base}\nwindow.search-app {{ background-image: {css}; }}\n\
+                 headerbar.search-helm, box.search-sidebar {{ background-color: transparent; }}\n"
+            );
+        }
+    }
+    stylesheet_with_wash_strength(dark, colour, strength)
+}
+
+/// The colours the gradient editor offers: twelve hues at
+/// one lightness and chroma, so each washes as strongly as
+/// the next, and two quiet ones, as on the Mac.
+pub fn gradient_swatches() -> Vec<(&'static str, String)> {
+    let hues: [(&str, f32); 12] = [
+        ("Red", 25.0),
+        ("Orange", 55.0),
+        ("Amber", 85.0),
+        ("Lime", 125.0),
+        ("Green", 150.0),
+        ("Teal", 185.0),
+        ("Cyan", 215.0),
+        ("Blue", 250.0),
+        ("Indigo", 275.0),
+        ("Violet", 300.0),
+        ("Magenta", 330.0),
+        ("Pink", 355.0),
+    ];
+    let mut swatches: Vec<(&'static str, String)> = hues
+        .iter()
+        .map(|(name, hue)| (*name, OkLab::from_lch(0.70, 0.14, *hue).hex()))
+        .collect();
+    swatches.push(("Graphite", OkLab::from_lch(0.62, 0.015, 260.0).hex()));
+    swatches.push(("Sand", OkLab::from_lch(0.78, 0.045, 75.0).hex()));
+    swatches
+}
+
+fn gradient_swatch(name: &str) -> String {
+    gradient_swatches()
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, hex)| hex.clone())
+        .unwrap_or_else(|| "#808080".to_string())
+}
+
+/// The ready-made gradients, as on the Mac.
+pub fn gradient_presets() -> Vec<(&'static str, SpaceGradient)> {
+    let named = |colours: &[&str]| {
+        SpaceGradient::new(colours.iter().map(|name| gradient_swatch(name)).collect())
+    };
+    vec![
+        ("Sunrise", named(&["Amber", "Pink"])),
+        ("Lagoon", named(&["Teal", "Blue"])),
+        ("Orchard", named(&["Lime", "Teal"])),
+        ("Dusk", named(&["Indigo", "Magenta", "Orange"])),
+        ("Glacier", named(&["Cyan", "Indigo"])),
+        ("Ember", named(&["Red", "Amber"])),
+    ]
+}
+
+/// A first gradient for a space: its colour, if it has one,
+/// into the hue beside it; Lagoon otherwise, as on the Mac.
+pub fn gradient_starting(colour: i32) -> SpaceGradient {
+    let from = ["", "Blue", "Green", "Orange", "Red", "Violet"];
+    let to = ["", "Violet", "Teal", "Pink", "Amber", "Pink"];
+    if colour > 0 && (colour as usize) < from.len() {
+        return SpaceGradient::new(vec![
+            gradient_swatch(from[colour as usize]),
+            gradient_swatch(to[colour as usize]),
+        ]);
+    }
+    gradient_presets()[1].1.clone()
 }
 
 fn widget_rules() -> &'static str {
@@ -643,6 +946,106 @@ mod tests {
             assert!((back.g - colour.g).abs() < 0.002);
             assert!((back.b - colour.b).abs() < 0.002);
         }
+    }
+
+    #[test]
+    fn gradient_hex_round_trips_and_rejects_the_unreadable() {
+        for hex in gradient_swatches().iter().map(|(_, hex)| hex.as_str()).chain([
+            "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff", "#7f7f7f", "#4285f5",
+        ]) {
+            assert_eq!(OkLab::from_hex(hex).unwrap().hex(), hex.to_lowercase(), "{hex}");
+        }
+        assert!(OkLab::from_hex("#12345").is_none());
+        assert!(OkLab::from_hex("#GGGGGG").is_none());
+        assert!((OkLab::from_hex("ffffff").unwrap().l - 1.0).abs() < 1e-4);
+        assert!((OkLab::from_hex("#000000").unwrap().l).abs() < 1e-4);
+        // No leading '#' reads too, as on the Mac.
+        assert_eq!(
+            OkLab::from_hex("4285F5").unwrap().hex(),
+            OkLab::from_hex("#4285f5").unwrap().hex()
+        );
+    }
+
+    #[test]
+    fn gradient_middle_is_no_greyer_than_the_ends() {
+        let gradient = SpaceGradient::new(vec!["#4285F5".into(), "#F59E33".into()]);
+        let ends = gradient.drawn();
+        assert_eq!(OkLab::along(&ends, 0.0).hex(), ends[0].hex());
+        assert_eq!(OkLab::along(&ends, 1.0).hex(), ends[1].hex());
+        let middle = OkLab::along(&ends, 0.5);
+        let plain = OkLab {
+            l: (ends[0].l + ends[1].l) / 2.0,
+            a: (ends[0].a + ends[1].a) / 2.0,
+            b: (ends[0].b + ends[1].b) / 2.0,
+        };
+        assert!(middle.chroma() >= ends[0].chroma().min(ends[1].chroma()) * 0.99);
+        assert!(plain.chroma() < middle.chroma() * 0.5, "a straight mix would have gone grey");
+        // Lightness runs evenly from one end to the other.
+        let mut last = ends[0].l;
+        for step in 1..=20 {
+            let l = OkLab::along(&ends, step as f32 / 20.0).l;
+            assert!((l - last - (ends[1].l - ends[0].l) / 20.0).abs() < 1e-6, "step {step}");
+            last = l;
+        }
+    }
+
+    #[test]
+    fn gradient_stops_are_even_and_close() {
+        for (name, preset) in gradient_presets() {
+            assert!(preset.usable(), "{name}");
+            let stops = preset.stops("subtle", false);
+            assert_eq!(stops.len(), SpaceGradient::STOPS, "{name}");
+            for pair in stops.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let distance = ((a.l - b.l).powi(2) + (a.a - b.a).powi(2) + (a.b - b.b).powi(2)).sqrt();
+                assert!(distance < 0.03, "{name} neighbouring stops");
+            }
+            let css = gradient_css(&preset, "subtle", false).unwrap();
+            assert!(css.starts_with("linear-gradient(135deg, "), "{name}: {css}");
+            assert_eq!(css.matches('%').count(), SpaceGradient::STOPS, "{name}");
+        }
+    }
+
+    #[test]
+    fn gradient_colours_are_held_to_the_washs_band() {
+        for hex in ["#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#00FFFF", "#FF00FF"]
+            .iter()
+            .copied()
+            .chain(gradient_swatches().iter().map(|(_, hex)| hex.as_str()))
+        {
+            let held = OkLab::from_hex(hex).unwrap().held();
+            assert!((0.56..=0.80).contains(&held.l), "{hex}");
+            assert!(held.chroma() <= 0.20 + 1e-6, "{hex}");
+        }
+    }
+
+    #[test]
+    fn gradient_presets_and_starting_are_the_macs() {
+        let names: Vec<&str> = gradient_presets().iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["Sunrise", "Lagoon", "Orchard", "Dusk", "Glacier", "Ember"]);
+        // No colour: Lagoon. A colour: it and the hue beside it.
+        assert_eq!(gradient_starting(0), gradient_presets()[1].1);
+        let green = gradient_starting(2);
+        let swatch = |name: &str| gradient_swatches().into_iter().find(|(n, _)| *n == name).unwrap().1;
+        assert_eq!(green.colours, vec![swatch("Green"), swatch("Teal")]);
+        assert_eq!(green.angle, SpaceGradient::DEFAULT_ANGLE);
+        assert!(!green.grain);
+    }
+
+    #[test]
+    fn gradient_look_falls_back_to_the_colour() {
+        // One readable colour is no gradient: the stylesheet
+        // is the colour's wash, as on the Mac.
+        let one = SpaceGradient::new(vec!["#4285F5".into()]);
+        assert!(!one.usable());
+        let sheet = stylesheet_with_look(false, 1, "subtle", Some(&one));
+        assert_eq!(sheet, stylesheet_with_wash(false, 1));
+        assert!(gradient_css(&one, "subtle", false).is_none());
+        // A usable gradient runs across the window.
+        let two = SpaceGradient::new(vec!["#4285F5".into(), "#F59E33".into()]);
+        let sheet = stylesheet_with_look(false, 1, "subtle", Some(&two));
+        assert!(sheet.contains("window.search-app { background-image: linear-gradient(135deg, "));
+        assert!(sheet.contains("background-color: transparent;"));
     }
 
     #[test]
