@@ -131,8 +131,10 @@ window on its own Wayland socket.
    the Mac): separate sets of tabs with sign-ins of their own,
    switched by the letter buttons above New Tab or `Ctrl+1` to
    `Ctrl+9`. The first space keeps the store from before spaces,
-   so turning them on signs nobody out. No space colours or
-   per-space downloads folders yet.
+   so turning them on signs nobody out. A space's colour (its
+   menu's Colour row) washes the chrome at the Mac's Subtle
+   strength; Rich and Vivid strengths and per-space downloads
+   folders are not ported yet.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
