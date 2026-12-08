@@ -132,8 +132,9 @@ window on its own Wayland socket.
    than the Mac's: no snapshot picture, no sessionStorage. And
    split tabs: two pages side by side in one tab (Split Tab in
    the tab menu; `Ctrl+Shift+Tab` hands the address field to the
-   other pane), kept across restarts. First cut: the partner
-   pane has no forms watcher, veil, or context menu of its own.
+   other pane), kept across restarts. Both panes are full
+   pages: forms, veil, context menus, and the rest of the
+   wiring are shared.
    And spaces (Settings › General, off unless asked for, as on
    the Mac): separate sets of tabs with sign-ins of their own,
    switched by the letter buttons above New Tab or `Ctrl+1` to
