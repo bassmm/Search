@@ -122,7 +122,11 @@ window on its own Wayland socket.
    they were when next shown — the on-screen tab, pins, readers,
    loading or sounding pages, active downloads, typed input, and
    sites kept awake from their card stay up. The sleep is lighter
-   than the Mac's: no snapshot picture, no sessionStorage.
+   than the Mac's: no snapshot picture, no sessionStorage. And
+   split tabs: two pages side by side in one tab (Split Tab in
+   the tab menu; `Ctrl+Shift+Tab` hands the address field to the
+   other pane), kept across restarts. First cut: the partner
+   pane has no forms watcher, veil, or context menu of its own.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
    sync, and the floating video window on Wayland.
