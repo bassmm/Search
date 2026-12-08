@@ -212,6 +212,7 @@ struct SpaceState {
     id: String,
     name: String,
     colour: i32,
+    downloads: String,
     session: Option<NetworkSession>,
 }
 
@@ -401,6 +402,7 @@ fn new_space(state: &Shared) {
         id: id.clone(),
         name,
         colour: 0,
+        downloads: String::new(),
         session: Some(session),
     });
     switch_space(state, &id);
@@ -430,6 +432,17 @@ fn close_space(state: &Shared, space_id: &str) {
         close_tab(state, &id);
     }
     refresh_space_buttons(state);
+    save_session(state);
+}
+
+/// Set (or clear, with empty) a space's downloads folder.
+fn set_space_downloads(state: &Shared, space_id: &str, folder: &str) {
+    {
+        let mut spaces = state.spaces.lock().unwrap();
+        if let Some(space) = spaces.iter_mut().find(|space| space.id == space_id) {
+            space.downloads = folder.to_string();
+        }
+    }
     save_session(state);
 }
 
@@ -552,6 +565,72 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
         colour_row.append(&colour_button);
     }
     content.append(&colour_row);
+    let folder_now = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .map(|space| space.downloads.clone())
+            .unwrap_or_default()
+    };
+    let folder_caption = Label::new(Some(&format!(
+        "Downloads: {}",
+        if folder_now.is_empty() {
+            "the Settings folder".to_string()
+        } else {
+            folder_now.clone()
+        }
+    )));
+    folder_caption.add_css_class("search-settings-caption");
+    folder_caption.set_xalign(0.0);
+    content.append(&folder_caption);
+    let folder_button = Button::with_label("Choose Downloads Folder…");
+    folder_button.add_css_class("search-door");
+    folder_button.set_halign(gtk4::Align::Start);
+    content.append(&folder_button);
+    if !folder_now.is_empty() {
+        let reset_button = Button::with_label("Use the Settings Folder");
+        reset_button.add_css_class("search-door");
+        reset_button.set_halign(gtk4::Align::Start);
+        let state_reset = state.clone();
+        let id_reset = space_id.to_string();
+        let popover_reset = popover.clone();
+        reset_button.connect_clicked(move |_| {
+            set_space_downloads(&state_reset, &id_reset, "");
+            popover_reset.popdown();
+        });
+        content.append(&reset_button);
+    }
+    {
+        let state_folder = state.clone();
+        let id_folder = space_id.to_string();
+        let popover_folder = popover.clone();
+        folder_button.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::builder()
+                .title("Downloads folder")
+                .build();
+            let state_done = state_folder.clone();
+            let id_done = id_folder.clone();
+            let popover_done = popover_folder.clone();
+            let parent = state_folder.window.clone();
+            dialog.select_folder(
+                Some(&parent),
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    if let Ok(file) = result {
+                        if let Some(path) = file.path() {
+                            set_space_downloads(
+                                &state_done,
+                                &id_done,
+                                &path.to_string_lossy(),
+                            );
+                        }
+                    }
+                    popover_done.popdown();
+                },
+            );
+        });
+    }
     let new_button = Button::with_label("New Space");
     new_button.add_css_class("search-door");
     new_button.set_halign(gtk4::Align::Start);
@@ -630,6 +709,7 @@ fn save_session(state: &Shared) {
                 id: space.id.clone(),
                 name: space.name.clone(),
                 colour: space.colour,
+                downloads: space.downloads.clone(),
             })
             .collect()
     };
@@ -795,6 +875,30 @@ fn compile_filter(state: &Shared) {
     });
 }
 
+/// The folder a download in this session is offered first:
+/// its space's own when set, else Settings', else ~/Downloads.
+/// A session no space claims (the default store) is the first
+/// space's.
+fn downloads_folder_for(state: &Shared, session: &NetworkSession) -> std::path::PathBuf {
+    let space_folder = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces
+            .iter()
+            .find(|space| space.session.as_ref() == Some(session))
+            .or_else(|| spaces.first())
+            .map(|space| space.downloads.clone())
+            .unwrap_or_default()
+    };
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    state
+        .prefs
+        .lock()
+        .unwrap()
+        .folder_for_download(&space_folder, &home)
+}
+
 fn wire_downloads(state: &Shared, session: &NetworkSession) {
     {
         let wired = state.download_sessions.lock().unwrap();
@@ -803,8 +907,9 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
         }
     }
     let state_dl = state.clone();
-    session.connect_download_started(move |_, download| {
+    session.connect_download_started(move |session, download| {
         let state_cb = state_dl.clone();
+        let session_dl = session.clone();
         let window = state_dl.window.clone();
         let record_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
         let url_for_record = download
@@ -814,9 +919,12 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
             .unwrap_or_default();
         let record_for_dialog = record_id.clone();
         download.connect_decide_destination(move |download, suggested| {
+            let folder = downloads_folder_for(&state_cb, &session_dl);
+            let _ = std::fs::create_dir_all(&folder);
             let dialog = gtk4::FileDialog::builder()
                 .title("Save download")
                 .initial_name(suggested)
+                .initial_folder(&gtk4::gio::File::for_path(&folder))
                 .build();
             let dl = download.clone();
             let state_save = state_cb.clone();
@@ -2904,6 +3012,57 @@ fn open_settings(state: &Shared) {
                 refresh_space_buttons(&state);
             }
             Propagation::Proceed
+        });
+    }
+    let downloads_row = GtkBox::new(Orientation::Horizontal, 8);
+    downloads_row.set_margin_top(4);
+    let downloads_caption = {
+        let chosen = state.prefs.lock().unwrap().downloads_dir.clone();
+        if chosen.is_empty() {
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            home.join("Downloads").to_string_lossy().into_owned()
+        } else {
+            chosen
+        }
+    };
+    let downloads_label = Label::new(Some(&format!("Downloads folder: {downloads_caption}")));
+    downloads_label.set_hexpand(true);
+    downloads_label.set_xalign(0.0);
+    downloads_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let downloads_button = Button::with_label("Choose…");
+    downloads_button.add_css_class("search-door");
+    downloads_row.append(&downloads_label);
+    downloads_row.append(&downloads_button);
+    card.append(&downloads_row);
+    {
+        let state = state.clone();
+        let downloads_label = downloads_label.clone();
+        downloads_button.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::builder()
+                .title("Downloads folder")
+                .build();
+            let state_done = state.clone();
+            let label_done = downloads_label.clone();
+            let parent = state.window.clone();
+            dialog.select_folder(
+                Some(&parent),
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    if let Ok(file) = result {
+                        if let Some(path) = file.path() {
+                            let text = path.to_string_lossy().into_owned();
+                            {
+                                let mut prefs = state_done.prefs.lock().unwrap();
+                                prefs.downloads_dir = text.clone();
+                                prefs.save(&state_done.prefs_path);
+                            }
+                            label_done.set_text(&format!("Downloads folder: {text}"));
+                        }
+                    }
+                },
+            );
         });
     }
     let import_button = Button::with_label("Import from another browser…");
@@ -6162,6 +6321,7 @@ fn build_ui(app: &Application) {
             id: search_core::session::FIRST_SPACE_ID.to_string(),
             name: "Personal".to_string(),
             colour: 0,
+            downloads: String::new(),
             session: None,
         }]),
         current_space: Mutex::new(search_core::session::FIRST_SPACE_ID.to_string()),
@@ -6536,6 +6696,7 @@ fn build_ui(app: &Application) {
                 id: def.id.clone(),
                 name: def.name.clone(),
                 colour: def.colour,
+                downloads: def.downloads.clone(),
                 session,
             });
         }
