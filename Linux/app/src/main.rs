@@ -159,6 +159,12 @@ struct TabState {
     shield_host_split: Option<String>,
     shield_on: bool,
     shield_on_split: bool,
+    // The YouTube skipper now on each pane, and the state it
+    // was put on for (so it is swapped only when that changes).
+    yt_scripts: Vec<webkit6::UserScript>,
+    yt_scripts_split: Vec<webkit6::UserScript>,
+    yt_key: String,
+    yt_key_split: String,
     // A sign-in the page just sent, held until the next page
     // judges it (see settle_sign_in).
     sent: Option<SentSignIn>,
@@ -1602,6 +1608,78 @@ fn apply_shield_all(state: &Shared) {
     };
     for (tab_id, split) in panes {
         apply_shield_pane(state, &tab_id, split, true);
+        retune_youtube(state, &tab_id, split);
+    }
+}
+
+/// The YouTube skipper follows Shield on a pane (YouTubeAds.
+/// scripts): on while Shield runs there, off while it does
+/// not, swapped only when that changes.
+fn retune_youtube(state: &Shared, tab_id: &str, split: bool) {
+    let (web, host, key) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let (host, web, key) = if split {
+            (
+                tab.shield_host_split.clone(),
+                tab.split_web.clone(),
+                tab.yt_key_split.clone(),
+            )
+        } else {
+            (
+                tab.shield_host.clone(),
+                Some(tab.web.clone()),
+                tab.yt_key.clone(),
+            )
+        };
+        (web, host, key)
+    };
+    let want = if shield_pane_on(state, host.as_deref()) {
+        "on"
+    } else {
+        "off"
+    };
+    if key == want {
+        return;
+    }
+    let old: Vec<webkit6::UserScript> = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if split {
+            tab.yt_key_split = want.to_string();
+            std::mem::take(&mut tab.yt_scripts_split)
+        } else {
+            tab.yt_key = want.to_string();
+            std::mem::take(&mut tab.yt_scripts)
+        }
+    };
+    let Some(web) = web else { return };
+    if let Some(manager) = web.user_content_manager() {
+        for script in &old {
+            manager.remove_script(script);
+        }
+        if want == "on" {
+            let script = UserScript::new(
+                &search_core::youtube::skipper_script(search_core::youtube::HOSTS),
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            );
+            manager.add_script(&script);
+            let mut tabs = state.tabs.lock().unwrap();
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                if split {
+                    tab.yt_scripts_split = vec![script];
+                } else {
+                    tab.yt_scripts = vec![script];
+                }
+            }
+        }
     }
 }
 
@@ -1621,6 +1699,7 @@ fn tune_shield_pane(state: &Shared, tab_id: &str, split: bool, uri: &str) {
         }
     }
     apply_shield_pane(state, tab_id, split, false);
+    retune_youtube(state, tab_id, split);
 }
 
 /// Load a pane's page, holding the first loads of the launch
@@ -3181,6 +3260,18 @@ fn register_tab_handlers(state: &Shared, id: String, web: &WebView, partner: boo
         manager.connect_script_message_received(Some("officeTrouble"), move |_, _| {
             retry_trouble(&state_retry, &id_retry, partner);
         });
+        // YouTube's settings menu stops at its end instead of
+        // scrolling the page on (YouTubeMenus, in YouTubeAds.
+        // swift): always, every frame; it does nothing off
+        // YouTube's hosts.
+        let menus = UserScript::new(
+            &search_core::youtube::menus_script(search_core::youtube::HOSTS),
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        );
+        manager.add_script(&menus);
     }
 }
 
@@ -4656,6 +4747,10 @@ fn add_tab_pinned(
         shield_host_split: None,
         shield_on: false,
         shield_on_split: false,
+        yt_scripts: Vec::new(),
+        yt_scripts_split: Vec::new(),
+        yt_key: String::new(),
+        yt_key_split: String::new(),
         sent: None,
         named: None,
         veil_sheet: None,

@@ -28,3 +28,4 @@ pub mod registrable;
 pub mod selection;
 pub mod session;
 pub mod shield;
+pub mod youtube;
