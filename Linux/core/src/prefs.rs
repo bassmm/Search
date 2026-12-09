@@ -165,7 +165,7 @@ impl Prefs {
     }
 
     pub fn blocker_paused_on(&self, host: &str) -> bool {
-        self.blocker_paused.iter().any(|paused| paused == host)
+        crate::shield::is_paused(&self.blocker_paused, host)
     }
 
     /// What was decided for this origin and kind: `Some(true)`
