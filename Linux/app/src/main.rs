@@ -714,7 +714,7 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     content.set_margin_end(10);
     content.set_margin_top(10);
     content.set_margin_bottom(10);
-    content.set_size_request(240, -1);
+    content.set_size_request(272, -1);
     let heading = Label::new(Some(&name_now));
     heading.add_css_class("search-settings-title");
     heading.set_xalign(0.0);
@@ -743,10 +743,30 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
             .unwrap_or(0)
     };
     for (index, colour_name) in search_core::design::SPACE_COLOUR_NAMES.iter().enumerate() {
-        let colour_button = Button::with_label(colour_name);
-        colour_button.add_css_class("search-door");
+        let colour_button = Button::new();
+        colour_button.set_size_request(22, 22);
+        colour_button.set_tooltip_text(Some(colour_name));
+        let css = gtk4::CssProvider::new();
+        let background = if index == 0 {
+            "background-color: transparent; \
+             background-image: linear-gradient(45deg, transparent 44%, rgba(128,128,128,0.9) 44%, rgba(128,128,128,0.9) 56%, transparent 56%); \
+             box-shadow: inset 0 0 0 1px rgba(128,128,128,0.9);"
+                .to_string()
+        } else {
+            format!(
+                "background-color: {}; background-image: none;",
+                search_core::design::SPACE_COLOURS[index].hex()
+            )
+        };
+        css.load_from_data(&format!(
+            "button {{ {background} border-radius: 11px; }} \
+             button.sel {{ box-shadow: inset 0 0 0 2px rgba(128,128,128,0.95); }}"
+        ));
+        colour_button
+            .style_context()
+            .add_provider(&css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
         if index as i32 == colour_now {
-            colour_button.add_css_class("search-space-current");
+            colour_button.add_css_class("sel");
         }
         let state_colour = state.clone();
         let id_colour = space_id.to_string();
@@ -829,10 +849,22 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     strength_row.set_margin_top(8);
     let strength_label = gtk4::Label::new(Some("Wash"));
     strength_row.append(&strength_label);
+    let strength_now = {
+        let spaces = state.spaces.lock().unwrap();
+        spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .map(|space| space.strength.clone())
+            .unwrap_or_default()
+    };
     for (value, name) in [("", "Subtle"), ("rich", "Rich"), ("vivid", "Vivid")] {
         let state_button = (*state).clone();
         let space_id = space_id.to_string();
         let button = Button::with_label(name);
+        button.add_css_class("search-door");
+        if value == strength_now {
+            button.add_css_class("search-space-current");
+        }
         button.connect_clicked(move |_| {
             set_space_strength(&state_button, &space_id, value);
         });
@@ -848,10 +880,15 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     gradient_row.set_margin_top(8);
     let gradient_label = gtk4::Label::new(Some("Gradient"));
     gradient_row.append(&gradient_label);
+    let gradient_now = shown_space_gradient(state, space_id);
     {
         let state_off = (*state).clone();
         let id_off = space_id.to_string();
         let off = Button::with_label("Off");
+        off.add_css_class("search-door");
+        if gradient_now.is_none() {
+            off.add_css_class("search-space-current");
+        }
         off.connect_clicked(move |_| {
             set_space_gradient(&state_off, &id_off, None);
         });
@@ -860,7 +897,25 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     for (name, preset) in search_core::design::gradient_presets() {
         let state_button = (*state).clone();
         let button_id = space_id.to_string();
-        let button = Button::with_label(name);
+        let button = Button::new();
+        button.set_size_request(22, 22);
+        button.set_tooltip_text(Some(name));
+        let css = gtk4::CssProvider::new();
+        css.load_from_data(&format!(
+            "button {{ background-image: linear-gradient({}deg, {}); \
+             background-color: transparent; border-radius: 11px; }} \
+             button.sel {{ box-shadow: inset 0 0 0 2px rgba(128,128,128,0.95); }}",
+            preset.angle as i32,
+            preset.colours.join(", ")
+        ));
+        button
+            .style_context()
+            .add_provider(&css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        if let Some(current) = &gradient_now {
+            if current.colours == preset.colours {
+                button.add_css_class("sel");
+            }
+        }
         button.connect_clicked(move |_| {
             let current = {
                 let spaces = state_button.spaces.lock().unwrap();

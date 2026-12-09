@@ -34,6 +34,15 @@ if [ -n "${SEARCH_LINUX_CLICK_MENU:-}" ]; then
   env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove 21 761 click 1
   sleep 2
 fi
+if [ -n "${SEARCH_LINUX_CLICK_SPACE:-}" ]; then
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove 115 761 click 1
+  sleep 1
+fi
+if [ -n "${SEARCH_LINUX_CLICK_XY:-}" ]; then
+  # shellcheck disable=SC2086
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove $SEARCH_LINUX_CLICK_XY click 1
+  sleep 2
+fi
 env -u WAYLAND_DISPLAY DISPLAY=:99 import -window root "$OUT"
 kill $APP_PID 2>/dev/null || true
 sleep 1
