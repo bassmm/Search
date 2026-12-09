@@ -7183,7 +7183,13 @@ fn build_ui(app: &Application) {
     }
     {
         let state = state.clone();
-        settings_button.connect_clicked(move |_| open_settings(&state));
+        settings_button.connect_clicked(move |_| {
+            let existing = state.settings_window.lock().unwrap().take();
+            match existing {
+                Some(window) => window.close(),
+                None => open_settings(&state),
+            }
+        });
     }
     {
         let state = state.clone();
