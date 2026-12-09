@@ -224,6 +224,9 @@ struct State {
     portal_tls_pending: Mutex<Option<(String, bool)>>,
     portal: Mutex<search_core::captive::Portal>,
     pill: GtkBox,
+    // A line told and taken away (the Mac's announce): exports
+    // and saves say what they did here.
+    announce_box: GtkBox,
     find_entry: Entry,
     find_label: Label,
     bookmark_button: Button,
@@ -242,6 +245,8 @@ struct State {
     tabs: Mutex<Vec<TabState>>,
     history: Mutex<History>,
     bookmarks: Mutex<Bookmarks>,
+    // Folders the bookmarks panel shows shut, by index path.
+    bookmark_collapsed: Mutex<std::collections::HashSet<Vec<usize>>>,
     // Shield's compiled lists: the built-in one, and the user's
     // own (with the store identifiers they were saved under).
     shield_builtin: Mutex<Option<UserContentFilter>>,
@@ -1501,6 +1506,101 @@ fn update_bookmark_icon(state: &Shared) {
     state
         .bookmark_button
         .set_icon_name(icon);
+}
+
+/// Say a line and take it away (the Mac's announce).
+fn announce(state: &Shared, text: &str) {
+    if let Some(label) = state
+        .announce_box
+        .first_child()
+        .and_then(|child| child.downcast::<Label>().ok())
+    {
+        label.set_text(text);
+    }
+    state.announce_box.set_visible(true);
+    let ann = state.announce_box.clone();
+    gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(3500), move || {
+        ann.set_visible(false);
+    });
+}
+
+/// File › Export Bookmarks… (BookmarksExport.swift): the
+/// bookmarks as a bookmarks page any browser can import, under
+/// "Search Bookmarks.html" in the downloads folder.
+fn export_bookmarks(state: &Shared) {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let folder = {
+        let space_folder = current_tab_id(state)
+            .and_then(|id| {
+                state
+                    .tabs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .map(|tab| tab.space.clone())
+            })
+            .and_then(|space_id| {
+                state
+                    .spaces
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|space| space.id == space_id)
+                    .map(|space| space.downloads.clone())
+            });
+        state
+            .prefs
+            .lock()
+            .unwrap()
+            .folder_for_download(space_folder.as_deref().unwrap_or(""), &home)
+    };
+    let _ = std::fs::create_dir_all(&folder);
+    // The in-process chooser, not the portal's: a save that
+    // waits on a portal that never answers is a save that
+    // never happens.
+    let chooser = gtk4::FileChooserDialog::new(
+        Some("Export Bookmarks"),
+        Some(&state.window),
+        gtk4::FileChooserAction::Save,
+        &[
+            ("_Cancel", gtk4::ResponseType::Cancel),
+            ("_Export", gtk4::ResponseType::Accept),
+        ],
+    );
+    chooser.set_modal(true);
+    let _ = chooser.set_current_folder(Some(&gtk4::gio::File::for_path(&folder)));
+    chooser.set_current_name("Search Bookmarks.html");
+    let state_done = state.clone();
+    chooser.connect_response(move |dialog, response| {
+        if response == gtk4::ResponseType::Accept {
+            if let Some(path) = dialog.file().and_then(|file| file.path()) {
+                let roots = state_done.bookmarks.lock().unwrap().roots.clone();
+                let text = search_core::bookmarks::html(&roots);
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        let count = search_core::bookmarks::count(&roots);
+                        announce(
+                            &state_done,
+                            &if count == 1 {
+                                "1 bookmark exported".to_string()
+                            } else {
+                                format!("{count} bookmarks exported")
+                            },
+                        );
+                    }
+                    Err(error) => announce(
+                        &state_done,
+                        &format!("Couldn't save the bookmarks: {error}"),
+                    ),
+                }
+            }
+        }
+        dialog.hide();
+    });
+    chooser.show();
 }
 
 fn toggle_bookmark(state: &Shared) {
@@ -7466,53 +7566,362 @@ fn refresh_history_panel(state: &Shared, list: &GtkBox, search: &Entry) {
     }
 }
 
+/// The name of a new folder, asked in a small popover over the
+/// button that asked (the Mac's Ask.name sheet): inside `parent`,
+/// or at the top level for an empty path. An empty name makes none.
+fn ask_new_folder(
+    state: &Shared,
+    parent: Vec<usize>,
+    anchor: &impl IsA<gtk4::Widget>,
+    list: &GtkBox,
+    search: &Entry,
+) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(anchor);
+    popover.set_position(gtk4::PositionType::Top);
+    let content = GtkBox::new(Orientation::Vertical, 8);
+    content.set_margin_start(10);
+    content.set_margin_end(10);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_size_request(240, -1);
+    let heading = Label::new(Some("New Folder"));
+    heading.add_css_class("search-settings-title");
+    heading.set_xalign(0.0);
+    content.append(&heading);
+    let entry = Entry::new();
+    entry.add_css_class("search-entry");
+    entry.set_placeholder_text(Some("Folder name"));
+    content.append(&entry);
+    let buttons = GtkBox::new(Orientation::Horizontal, 6);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel = Button::with_label("Cancel");
+    cancel.add_css_class("search-door");
+    let make = Button::with_label("Make");
+    make.add_css_class("search-door");
+    buttons.append(&cancel);
+    buttons.append(&make);
+    content.append(&buttons);
+    popover.set_child(Some(&content));
+    {
+        let popover = popover.clone();
+        cancel.connect_clicked(move |_| popover.popdown());
+    }
+    {
+        let state = state.clone();
+        let popover = popover.clone();
+        let entry = entry.clone();
+        let list = list.clone();
+        let search = search.clone();
+        let parent = parent.clone();
+        make.connect_clicked(move |_| {
+            finish_new_folder(&state, &parent, &popover, &entry, &list, &search)
+        });
+    }
+    {
+        let state = state.clone();
+        let popover = popover.clone();
+        let entry = entry.clone();
+        let list = list.clone();
+        let search = search.clone();
+        entry.clone().connect_activate(move |_| {
+            finish_new_folder(&state, &parent, &popover, &entry, &list, &search)
+        });
+    }
+    popover.popup();
+    entry.grab_focus();
+}
+
+fn finish_new_folder(
+    state: &Shared,
+    parent: &[usize],
+    popover: &gtk4::Popover,
+    entry: &Entry,
+    list: &GtkBox,
+    search: &Entry,
+) {
+    let name = entry.text();
+    {
+        let mut bookmarks = state.bookmarks.lock().unwrap();
+        if bookmarks.add_folder(&name, parent) {
+            bookmarks.save(&state.bookmarks_path);
+        }
+    }
+    state.bookmark_collapsed.lock().unwrap().remove(parent);
+    popover.popdown();
+    refresh_completion(state);
+    refresh_bookmarks_bar(state);
+    refresh_bookmarks_panel(state, list, search);
+}
+
 fn refresh_bookmarks_panel(state: &Shared, list: &GtkBox, search: &Entry) {
     clear_box(list);
     let needle = search.text().to_lowercase();
-    let sites = state.bookmarks.lock().unwrap().sites();
-    let mut shown = 0;
-    for (title, url) in &sites {
-        if !needle.is_empty()
-            && !url.to_lowercase().contains(&needle)
-            && !title.to_lowercase().contains(&needle)
-        {
-            continue;
+    if !needle.is_empty() {
+        // Searching shows matching sites flat, folders away.
+        let sites = state.bookmarks.lock().unwrap().sites();
+        let mut shown = 0;
+        for (title, url) in &sites {
+            if !url.to_lowercase().contains(&needle)
+                && !title.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            shown += 1;
+            let (row, open, delete) = panel_row_shell(
+                if title.is_empty() { url } else { title },
+                &display_host_path(url),
+                Some(url),
+                true,
+            );
+            {
+                let state = state.clone();
+                let url = url.clone();
+                open.connect_clicked(move |_| {
+                    open_bookmark_url(&state, &url);
+                    close_panel(&state, PanelKind::Bookmarks);
+                });
+            }
+            {
+                let state = state.clone();
+                let list = list.clone();
+                let search = search.clone();
+                let url = url.clone();
+                delete.connect_clicked(move |_| {
+                    let mut bookmarks = state.bookmarks.lock().unwrap();
+                    bookmarks.remove_url(&url);
+                    bookmarks.save(&state.bookmarks_path);
+                    drop(bookmarks);
+                    refresh_completion(&state);
+                    refresh_bookmarks_bar(&state);
+                    refresh_bookmarks_panel(&state, &list, &search);
+                });
+            }
+            list.append(&row);
         }
-        shown += 1;
-        let (row, open, delete) = panel_row_shell(
-            if title.is_empty() { url } else { title },
-            &display_host_path(url),
-            Some(url),
-            true,
-        );
-        {
-            let state = state.clone();
-            let url = url.clone();
-            open.connect_clicked(move |_| {
-                open_bookmark_url(&state, &url);
-                close_panel(&state, PanelKind::Bookmarks);
-            });
+        if shown == 0 {
+            empty_panel_label(list, "No bookmarks match.");
         }
-        {
-            let state = state.clone();
-            let list = list.clone();
-            let search = search.clone();
-            let url = url.clone();
-            delete.connect_clicked(move |_| {
-                let mut bookmarks = state.bookmarks.lock().unwrap();
-                bookmarks.remove_url(&url);
-                bookmarks.save(&state.bookmarks_path);
-                drop(bookmarks);
-                refresh_completion(&state);
-                refresh_bookmarks_bar(&state);
-                refresh_bookmarks_panel(&state, &list, &search);
-            });
-        }
-        list.append(&row);
+        return;
     }
-    if shown == 0 {
-        empty_panel_label(list, "No bookmarks match.");
+    let roots = state.bookmarks.lock().unwrap().roots.clone();
+    if roots.is_empty() {
+        empty_panel_label(list, "No bookmarks yet.");
+        return;
     }
+    let collapsed = state.bookmark_collapsed.lock().unwrap().clone();
+    bookmark_rows(state, list, search, &roots, Vec::new(), 0, &collapsed);
+}
+
+/// One level of the bookmarks tree in the panel: sites open,
+/// folders fold (BookmarksPanel on the Mac).
+fn bookmark_rows(
+    state: &Shared,
+    list: &GtkBox,
+    search: &Entry,
+    nodes: &[Bookmark],
+    path: Vec<usize>,
+    depth: i32,
+    collapsed: &std::collections::HashSet<Vec<usize>>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let mut here = path.clone();
+        here.push(index);
+        match node {
+            Bookmark::Site { title, url } => {
+                let (row, open, delete) = panel_row_shell(
+                    if title.is_empty() { url } else { title },
+                    &display_host_path(url),
+                    Some(url),
+                    true,
+                );
+                row.set_margin_start(depth * 18);
+                {
+                    let state = state.clone();
+                    let url = url.clone();
+                    open.connect_clicked(move |_| {
+                        open_bookmark_url(&state, &url);
+                        close_panel(&state, PanelKind::Bookmarks);
+                    });
+                }
+                {
+                    let state = state.clone();
+                    let list = list.clone();
+                    let search = search.clone();
+                    let path = here.clone();
+                    delete.connect_clicked(move |_| {
+                        let mut bookmarks = state.bookmarks.lock().unwrap();
+                        bookmarks.remove_at(&path);
+                        bookmarks.save(&state.bookmarks_path);
+                        drop(bookmarks);
+                        refresh_completion(&state);
+                        refresh_bookmarks_bar(&state);
+                        refresh_bookmarks_panel(&state, &list, &search);
+                    });
+                }
+                list.append(&row);
+            }
+            Bookmark::Folder { title, children } => {
+                let shut = collapsed.contains(&here);
+                let count = search_core::bookmarks::count(children);
+                let caption = if children.is_empty() {
+                    "Empty folder".to_string()
+                } else if count == 1 {
+                    "1 bookmark".to_string()
+                } else {
+                    format!("{count} bookmarks")
+                };
+                let row = GtkBox::new(Orientation::Horizontal, 4);
+                row.set_margin_start(depth * 18);
+                let chevron = Button::from_icon_name(if shut {
+                    "pan-right-symbolic"
+                } else {
+                    "pan-down-symbolic"
+                });
+                chevron.add_css_class("search-door");
+                chevron.set_valign(gtk4::Align::Center);
+                row.append(&chevron);
+                let open = Button::new();
+                open.add_css_class("search-panel-row");
+                open.set_hexpand(true);
+                let outer = GtkBox::new(Orientation::Horizontal, 8);
+                outer.set_hexpand(true);
+                let icon = gtk4::Image::from_icon_name("folder-symbolic");
+                icon.set_pixel_size(16);
+                icon.set_valign(gtk4::Align::Center);
+                outer.append(&icon);
+                let inner = GtkBox::new(Orientation::Vertical, 1);
+                inner.set_hexpand(true);
+                let title_label = Label::new(Some(title));
+                title_label.set_xalign(0.0);
+                title_label.set_hexpand(true);
+                title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                let caption_label = Label::new(Some(&caption));
+                caption_label.add_css_class("search-panel-caption");
+                caption_label.set_xalign(0.0);
+                caption_label.set_hexpand(true);
+                caption_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                inner.append(&title_label);
+                inner.append(&caption_label);
+                outer.append(&inner);
+                open.set_child(Some(&outer));
+                row.append(&open);
+                let delete = Button::from_icon_name("window-close-symbolic");
+                delete.add_css_class("search-door");
+                delete.set_valign(gtk4::Align::Center);
+                row.append(&delete);
+                list.append(&row);
+                let toggle = |state: &Shared, list: &GtkBox, search: &Entry, path: Vec<usize>| {
+                    let mut collapsed = state.bookmark_collapsed.lock().unwrap();
+                    if !collapsed.remove(&path) {
+                        collapsed.insert(path);
+                    }
+                    drop(collapsed);
+                    refresh_bookmarks_panel(state, list, search);
+                };
+                {
+                    let state = state.clone();
+                    let list = list.clone();
+                    let search = search.clone();
+                    let path = here.clone();
+                    chevron.connect_clicked(move |_| {
+                        toggle(&state, &list, &search, path.clone())
+                    });
+                }
+                {
+                    let state = state.clone();
+                    let list = list.clone();
+                    let search = search.clone();
+                    let path = here.clone();
+                    open.connect_clicked(move |_| {
+                        toggle(&state, &list, &search, path.clone())
+                    });
+                }
+                {
+                    let state = state.clone();
+                    let list = list.clone();
+                    let search = search.clone();
+                    let path = here.clone();
+                    let title = title.clone();
+                    let held = !children.is_empty();
+                    let count = search_core::bookmarks::count(children);
+                    delete.connect_clicked(move |_| {
+                        if held {
+                            // A folder with anything in it asks
+                            // first: it all goes with it.
+                            let detail = match count {
+                                0 => "The empty folders in it go too.".to_string(),
+                                1 => "The bookmark in it goes too.".to_string(),
+                                n => format!("The {n} bookmarks in it go too."),
+                            };
+                            let dialog = gtk4::AlertDialog::builder().build();
+                            dialog.set_message(&format!("Remove \u{201c}{title}\u{201d}?"));
+                            dialog.set_detail(&detail);
+                            dialog.set_buttons(&["Cancel", "Remove"]);
+                            dialog.set_cancel_button(0);
+                            dialog.set_default_button(0);
+                            let state_done = state.clone();
+                            let list_done = list.clone();
+                            let search_done = search.clone();
+                            let path_done = path.clone();
+                            let parent = state_done.window.clone();
+                            dialog.choose(
+                                Some(&parent),
+                                None::<&gtk4::gio::Cancellable>,
+                                move |result| {
+                                    if result == Ok(1) {
+                                        remove_bookmark_at(
+                                            &state_done,
+                                            &list_done,
+                                            &search_done,
+                                            &path_done,
+                                        );
+                                    }
+                                },
+                            );
+                        } else {
+                            remove_bookmark_at(&state, &list, &search, &path);
+                        }
+                    });
+                }
+                if !shut {
+                    let controls = GtkBox::new(Orientation::Horizontal, 4);
+                    controls.set_margin_start(depth * 18 + 34);
+                    controls.set_margin_top(2);
+                    let inside = Button::with_label("New Folder Inside…");
+                    inside.add_css_class("search-door");
+                    {
+                        let state = state.clone();
+                        let list = list.clone();
+                        let search = search.clone();
+                        let path = here.clone();
+                        let anchor = inside.clone();
+                        inside.connect_clicked(move |_| {
+                            ask_new_folder(&state, path.clone(), &anchor, &list, &search)
+                        });
+                    }
+                    controls.append(&inside);
+                    list.append(&controls);
+                    bookmark_rows(state, list, search, children, here, depth + 1, collapsed);
+                }
+            }
+        }
+    }
+}
+
+fn remove_bookmark_at(state: &Shared, list: &GtkBox, search: &Entry, path: &[usize]) {
+    state
+        .bookmark_collapsed
+        .lock()
+        .unwrap()
+        .retain(|held| !held.starts_with(path));
+    let mut bookmarks = state.bookmarks.lock().unwrap();
+    bookmarks.remove_at(path);
+    bookmarks.save(&state.bookmarks_path);
+    drop(bookmarks);
+    refresh_completion(state);
+    refresh_bookmarks_bar(state);
+    refresh_bookmarks_panel(state, list, search);
 }
 
 /// The text box inside a panel row's open button, where a
@@ -7716,9 +8125,9 @@ fn build_panel(
     parent: &impl IsA<gtk4::Widget>,
 ) -> (gtk4::Popover, GtkBox, Entry) {
     let (title, footer) = match kind {
-        PanelKind::Bookmarks => ("Bookmarks", None),
         PanelKind::History => ("History", Some("Clear history")),
         PanelKind::Downloads => ("Downloads", Some("Clear finished")),
+        PanelKind::Bookmarks => ("Bookmarks", Some("New Folder…")),
     };
     let popover = gtk4::Popover::new();
     popover.set_parent(parent);
@@ -7761,6 +8170,7 @@ fn build_panel(
         let state = state.clone();
         let list = list.clone();
         let search = search.clone();
+        let anchor = footer_button.clone();
         footer_button.connect_clicked(move |_| {
             match kind {
                 PanelKind::History => {
@@ -7773,7 +8183,9 @@ fn build_panel(
                     store.clear_finished();
                     store.save(&state.downloads_path);
                 }
-                PanelKind::Bookmarks => {}
+                PanelKind::Bookmarks => {
+                    ask_new_folder(&state, Vec::new(), &anchor, &list, &search);
+                }
             }
             refresh_panel(&state, kind, &list, &search);
         });
@@ -10700,10 +11112,12 @@ fn build_ui(app: &Application) {
     let bookmarks_button = menu_item("user-bookmarks-symbolic", "Bookmarks");
     let history_button = menu_item("document-open-recent-symbolic", "History");
     let downloads_button = menu_item("folder-download-symbolic", "Downloads");
+    let export_button = menu_item("document-save-symbolic", "Export Bookmarks…");
     let settings_button = menu_item("preferences-system-symbolic", "Settings");
     menu_box.append(&bookmarks_button);
     menu_box.append(&history_button);
     menu_box.append(&downloads_button);
+    menu_box.append(&export_button);
     menu_box.append(&settings_button);
     bottom_row.append(&menu_button);
     bottom_row.append(&space_box);
@@ -10756,6 +11170,15 @@ fn build_ui(app: &Application) {
     pill.append(&bookmark_button);
     pill.set_visible(false);
     overlay.add_overlay(&pill);
+    let announce_box = GtkBox::new(Orientation::Horizontal, 4);
+    announce_box.add_css_class("search-address-pill");
+    announce_box.set_halign(gtk4::Align::Center);
+    announce_box.set_valign(gtk4::Align::Start);
+    announce_box.set_margin_top(10);
+    let announce_label = Label::new(None);
+    announce_box.append(&announce_label);
+    announce_box.set_visible(false);
+    overlay.add_overlay(&announce_box);
 
     let find_bar = GtkBox::new(Orientation::Horizontal, 6);
     find_bar.add_css_class("search-findbar-card");
@@ -10848,6 +11271,7 @@ fn build_ui(app: &Application) {
         portal_tls_pending: Mutex::new(None),
         portal: Mutex::new(search_core::captive::Portal::default()),
         pill,
+        announce_box,
         find_entry: find_entry.clone(),
         find_label,
         bookmark_button: bookmark_button.clone(),
@@ -10859,6 +11283,7 @@ fn build_ui(app: &Application) {
         tabs: Mutex::new(Vec::new()),
         history: Mutex::new(History::load(&search_core::paths::history_file())),
         bookmarks: Mutex::new(Bookmarks::load(&search_core::paths::bookmarks_file())),
+        bookmark_collapsed: Mutex::new(std::collections::HashSet::new()),
         shield_builtin: Mutex::new(None),
         shield_builtin_id: Mutex::new(None),
         shield_custom: Mutex::new(Vec::new()),
@@ -11051,6 +11476,14 @@ fn build_ui(app: &Application) {
         downloads_button.connect_clicked(move |_| {
             toggle_panel(&state, PanelKind::Downloads, &menu_button);
             menu_popover.popdown();
+        });
+    }
+    {
+        let state = state.clone();
+        let menu_popover = menu_popover.clone();
+        export_button.connect_clicked(move |_| {
+            menu_popover.popdown();
+            export_bookmarks(&state);
         });
     }
     {

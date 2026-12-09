@@ -114,6 +114,41 @@ impl Bookmarks {
         remove(&mut self.roots, url)
     }
 
+    /// A folder of your own at the end of `parent` (the top level
+    /// for an empty path), its name trimmed. An empty name, or a
+    /// path that is not a folder, makes none.
+    pub fn add_folder(&mut self, title: &str, parent: &[usize]) -> bool {
+        let title = title.trim();
+        if title.is_empty() {
+            return false;
+        }
+        match nodes_at_mut(&mut self.roots, parent) {
+            Some(nodes) => {
+                nodes.push(Bookmark::Folder {
+                    title: title.to_string(),
+                    children: Vec::new(),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove the node at `path` (indices from the top level).
+    /// Unlike `remove_url`, an emptied folder stays.
+    pub fn remove_at(&mut self, path: &[usize]) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        match nodes_at_mut(&mut self.roots, &path[..path.len() - 1]) {
+            Some(nodes) if path[path.len() - 1] < nodes.len() => {
+                nodes.remove(path[path.len() - 1]);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Bookmark the page if it is not bookmarked, and unbookmark it if
     /// it is. Returns true when the page is bookmarked afterwards.
     pub fn toggle(&mut self, title: &str, url: &str) -> bool {
@@ -124,6 +159,77 @@ impl Bookmarks {
             self.add(title, url)
         }
     }
+}
+
+/// The children at `path`, or None when any step is missing or
+/// is not a folder.
+fn nodes_at_mut<'a>(roots: &'a mut Vec<Bookmark>, path: &[usize]) -> Option<&'a mut Vec<Bookmark>> {
+    if path.is_empty() {
+        return Some(roots);
+    }
+    match roots.get_mut(path[0]) {
+        Some(Bookmark::Folder { children, .. }) => nodes_at_mut(children, &path[1..]),
+        _ => None,
+    }
+}
+
+/// How many bookmarked sites a tree holds (`Bookmarks.count`).
+pub fn count(nodes: &[Bookmark]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            Bookmark::Site { .. } => 1,
+            Bookmark::Folder { children, .. } => count(children),
+        })
+        .sum()
+}
+
+/// Our bookmarks as a bookmarks page, written as Chrome writes its
+/// own: the same header, and the top level in a "Bookmarks bar"
+/// folder marked PERSONAL_TOOLBAR_FOLDER, which `parse` lifts back
+/// to the top — so a file exported, tidied somewhere else and
+/// brought back in replacing comes back as it went. No dates
+/// (none are kept) and no icons (`BookmarksFile.html` on the Mac).
+pub fn html(roots: &[Bookmark]) -> String {
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    fn line(out: &mut String, depth: usize, text: &str) {
+        out.push_str(&"    ".repeat(depth));
+        out.push_str(text);
+        out.push('\n');
+    }
+    fn write(out: &mut String, nodes: &[Bookmark], depth: usize) {
+        for node in nodes {
+            match node {
+                Bookmark::Site { title, url } => {
+                    line(
+                        out,
+                        depth,
+                        &format!("<DT><A HREF=\"{}\">{}</A>", escape(url), escape(title)),
+                    );
+                }
+                Bookmark::Folder { title, children } => {
+                    line(out, depth, &format!("<DT><H3>{}</H3>", escape(title)));
+                    line(out, depth, "<DL><p>");
+                    write(out, children, depth + 1);
+                    line(out, depth, "</DL><p>");
+                }
+            }
+        }
+    }
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<!-- This is an automatically generated file.\n     It will be read and overwritten.\n     DO NOT EDIT! -->\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n\n",
+    );
+    line(&mut out, 1, "<DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>");
+    line(&mut out, 1, "<DL><p>");
+    write(&mut out, roots, 2);
+    line(&mut out, 1, "</DL><p>");
+    out.push_str("</DL><p>\n");
+    out
 }
 
 /// Parse a Netscape bookmark file. Returns an empty list when the
@@ -463,6 +569,46 @@ mod tests {
         assert!(bookmarks.remove_url("https://example.com/"));
         assert!(!bookmarks.remove_url("https://example.com/"));
         assert!(bookmarks.sites().is_empty());
+    }
+
+    #[test]
+    fn folders_are_made_and_removed_by_path() {
+        let mut bookmarks = Bookmarks::default();
+        assert!(!bookmarks.add_folder("  ", &[]));
+        assert!(bookmarks.add_folder("News", &[]));
+        assert!(bookmarks.add_folder("Tech", &[0]));
+        assert!(!bookmarks.add_folder("Nope", &[5]));
+        assert!(!bookmarks.add_folder("Nope", &[0, 0, 0]));
+        assert_eq!(count(&bookmarks.roots), 0);
+        assert!(bookmarks.remove_at(&[0, 0]));
+        assert!(!bookmarks.remove_at(&[0, 0]));
+        assert!(!bookmarks.remove_at(&[]));
+        assert!(bookmarks.remove_at(&[0]));
+        assert!(bookmarks.roots.is_empty());
+    }
+
+    #[test]
+    fn html_round_trips_through_parse() {
+        let roots = vec![
+            Bookmark::site("Fish & Chips", "https://example.com/?a=1&b=2"),
+            Bookmark::Folder {
+                title: "Tech <Daily>".to_string(),
+                children: vec![
+                    Bookmark::site("Rust \"-lang\"", "https://www.rust-lang.org/"),
+                    Bookmark::Folder {
+                        title: "Empty".to_string(),
+                        children: Vec::new(),
+                    },
+                ],
+            },
+        ];
+        let text = html(&roots);
+        assert!(text.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        assert!(text.contains("PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar"));
+        assert!(text.contains("Fish &amp; Chips"));
+        assert!(text.contains("Tech &lt;Daily&gt;"));
+        assert_eq!(parse(&text), roots);
+        assert_eq!(count(&roots), 2);
     }
 
     #[test]
