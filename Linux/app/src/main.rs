@@ -142,6 +142,17 @@ struct TabState {
     // with when: the Go to item reads it while it is fresh.
     selection_text: String,
     selection_at_ms: u64,
+    // What the failed page says (Trouble, as on the Mac), the
+    // address it failed at, and whether the Trouble page is up in
+    // the partner pane: retries (see dns_retry) read them.
+    failure: Option<String>,
+    failed_at: Option<String>,
+    trouble_showing: bool,
+    failure_split: bool,
+    // This tab's tries at a page that failed on its lookup, the
+    // timer guard for them (bumped to cancel), as on the Mac.
+    retry: search_core::dns_retry::Retry,
+    retry_gen: u64,
     // A sign-in the page just sent, held until the next page
     // judges it (see settle_sign_in).
     sent: Option<SentSignIn>,
@@ -1769,7 +1780,7 @@ fn tab_display(title: &str, url: &str, private: bool, name: &str) -> String {
 fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
     register_tab_handlers(state, tab_id.to_string(), web, true);
     wire_web_menu(state, tab_id.to_string(), web);
-    wire_web_requests(state, tab_id.to_string(), web);
+    wire_web_requests(state, tab_id.to_string(), web, true);
     let state_w = state.clone();
     let id_w = tab_id.to_string();
     web.connect_load_changed(move |web, event| {
@@ -1799,6 +1810,10 @@ fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
                 apply_pane_settings(&state_w, web, private, &uri);
                 apply_veil_sheet_to(&state_w, &id_w, &uri, web, true);
             }
+            webkit6::LoadEvent::Committed => {
+                let uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
+                page_committed(&state_w, &id_w, true, &uri);
+            }
             webkit6::LoadEvent::Finished => {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
@@ -1811,6 +1826,14 @@ fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
                     // The partner was put to sleep with its tab:
                     // this finish is the blank, not a page.
                     if tab.asleep && page_url == "about:blank" {
+                        return;
+                    }
+                    // The Trouble page finishing is not a page:
+                    // it must not overwrite the partner's address.
+                    if tab.trouble_showing
+                        && tab.failure_split
+                        && (page_url.is_empty() || page_url == "about:blank")
+                    {
                         return;
                     }
                     tab.split_url = page_url.clone();
@@ -2055,6 +2078,18 @@ fn select_tab(state: &Shared, id: &str) {
         run_find(state);
     }
     save_session(state);
+    // A try that was waiting for the tab to be looked at goes now
+    // (DNSRetry.shown).
+    let waiting = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.retry.waiting_for_sight())
+            .unwrap_or(false)
+    };
+    if waiting {
+        fire_retry(state, id);
+    }
 }
 
 /// The page-side handlers every pane gets: the hide-element
@@ -2134,6 +2169,13 @@ fn register_tab_handlers(state: &Shared, id: String, web: &WebView, partner: boo
         let id_sel = id.clone();
         manager.connect_script_message_received(Some("officeSelection"), move |_, value| {
             selection_message(&state_sel, &id_sel, value);
+        });
+        // The Trouble page's Try again.
+        manager.register_script_message_handler("officeTrouble", None);
+        let state_retry = state.clone();
+        let id_retry = id.clone();
+        manager.connect_script_message_received(Some("officeTrouble"), move |_, _| {
+            retry_trouble(&state_retry, &id_retry, partner);
         });
     }
 }
@@ -2259,10 +2301,242 @@ fn wire_web_menu(state: &Shared, id: String, web: &WebView) {
     }
 }
 
+/// Whether the tab's page is in sight: the live tab, in a window
+/// that shows (DNSRetry's `inSight`).
+fn tab_in_sight(state: &Shared, tab_id: &str) -> bool {
+    current_tab_id(state).as_deref() == Some(tab_id) && state.window.is_visible()
+}
+
+/// Supersede a tab's retry timer: the pending try itself stays
+/// (the network changing, or the tab being looked at, can still
+/// fire it), only the countdown is gone.
+fn cancel_retry_timer(state: &Shared, tab_id: &str) {
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.retry_gen += 1;
+    }
+}
+
+/// Arm a tab's next retry for its wait. Supersedes any countdown
+/// already armed.
+fn arm_retry_timer(state: &Shared, tab_id: &str, wait_ms: u64) {
+    let gen = {
+        let mut tabs = state.tabs.lock().unwrap();
+        match tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            Some(tab) => {
+                tab.retry_gen += 1;
+                tab.retry_gen
+            }
+            None => return,
+        }
+    };
+    let state_timer = state.clone();
+    let id_timer = tab_id.to_string();
+    gtk4::glib::timeout_add_local_once(
+        std::time::Duration::from_millis(wait_ms),
+        move || {
+            let live = {
+                let tabs = state_timer.tabs.lock().unwrap();
+                tabs.iter()
+                    .find(|tab| tab.id == id_timer)
+                    .map(|tab| tab.retry_gen == gen)
+                    .unwrap_or(false)
+            };
+            if live {
+                fire_retry(&state_timer, &id_timer);
+            }
+        },
+    );
+}
+
+/// The time has come, the tab was looked at, or the network
+/// changed: ask for the failed page again, if it is still the
+/// failed page and the tab is in sight.
+fn fire_retry(state: &Shared, tab_id: &str) {
+    let in_sight = tab_in_sight(state, tab_id);
+    let load = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if tab.failure.is_none() {
+            return;
+        }
+        let failed = tab.failed_at.clone();
+        if failed.is_none() || failed.as_deref() != tab.retry.url() {
+            tab.retry.stop();
+            return;
+        }
+        match tab.retry.fire(in_sight) {
+            search_core::dns_retry::Fire::Reload => {
+                let split = tab.failure_split;
+                let web = match (split, &tab.split_web) {
+                    (true, Some(partner)) => partner.clone(),
+                    _ => tab.web.clone(),
+                };
+                Some((web, failed.unwrap()))
+            }
+            _ => None,
+        }
+    };
+    if let Some((web, url)) = load {
+        // The failed page was replaced by Trouble, so a reload
+        // would reload Trouble: ask for the address again.
+        web.load_uri(&url);
+    }
+}
+
+/// The Trouble page's Try again: counts as a try when one was
+/// pending, and asks for the failed address either way.
+fn retry_trouble(state: &Shared, tab_id: &str, split: bool) {
+    let load = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        tab.retry_gen += 1;
+        tab.retry.fire(true);
+        let web = match (split, &tab.split_web) {
+            (true, Some(partner)) => partner.clone(),
+            _ => tab.web.clone(),
+        };
+        tab.failed_at.clone().map(|url| (web, url))
+    };
+    if let Some((web, url)) = load {
+        web.load_uri(&url);
+    }
+}
+
+/// Put the Trouble page up in the pane that failed: what there is
+/// to say when the page never came, and Try again.
+fn show_trouble(state: &Shared, tab_id: &str, split: bool) {
+    let dark = current_dark(state);
+    let load = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let Some(message) = &tab.failure else {
+            return;
+        };
+        let web = match (split, &tab.split_web) {
+            (true, Some(partner)) => partner.clone(),
+            _ => tab.web.clone(),
+        };
+        Some((web, search_core::dns_retry::trouble_html(message, dark)))
+    };
+    if let Some((web, html)) = load {
+        // Deferred to idle: WebKit commits its own error page
+        // after the load-failed signal returns, and would
+        // overwrite a Trouble page loaded from inside it.
+        gtk4::glib::idle_add_local_once(move || {
+            web.load_html(&html, None);
+        });
+    }
+}
+
+/// A page arrived in a pane: the failed page it replaced is no
+/// longer failed. Only a real page counts — the Trouble page
+/// itself commits as about:blank.
+fn page_committed(state: &Shared, tab_id: &str, split: bool, uri: &str) {
+    if !(uri.starts_with("http://") || uri.starts_with("https://")) {
+        return;
+    }
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        if tab.trouble_showing && tab.failure_split == split {
+            tab.trouble_showing = false;
+            tab.failure = None;
+            tab.failed_at = None;
+            tab.retry.stop();
+            tab.retry_gen += 1;
+        }
+    }
+}
+
+/// A load failed: a lookup failure goes to the tab's retries and
+/// says so honestly; anything else stops them and says what
+/// happened. Either way the pane shows Trouble.
+fn handle_load_failed(
+    state: &Shared,
+    tab_id: &str,
+    split: bool,
+    failed_uri: &str,
+    error: &gtk4::glib::Error,
+) {
+    let domain = error.domain().as_str().to_string();
+    let code = error.code();
+    let message = error.message().to_string();
+    if std::env::var_os("SEARCH_LINUX_DNS_DEBUG").is_some() {
+        eprintln!("[dns] {failed_uri} domain={domain} code={code} message={message:?}");
+    }
+    if search_core::dns_retry::is_cancelled(&domain, code) || failed_uri.is_empty() {
+        return;
+    }
+    let in_sight = tab_in_sight(state, tab_id);
+    // Asked before the tab lock is taken (the history lock is its
+    // own): has this host been visited before?
+    let known = search_core::prefs::host_of(failed_uri)
+        .map(|host| state.history.lock().unwrap().known_host(&host))
+        .unwrap_or(false);
+    let wait = {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        tab.trouble_showing = true;
+        tab.failure_split = split;
+        tab.failed_at = Some(failed_uri.to_string());
+        // A tab with no title yet is named for the site that
+        // failed, while it is failing.
+        if tab.title.is_empty() {
+            if let Some(host) = search_core::prefs::host_of(failed_uri) {
+                tab.title = host;
+                tab.label.set_text(&tab_display(
+                    &tab.title.clone(),
+                    &tab.url.clone(),
+                    tab.private,
+                    &tab.name.clone(),
+                ));
+                tab.mark.set_text(&mark_text(&tab.title.clone(), &tab.url.clone()));
+            }
+        }
+        if search_core::dns_retry::is_lookup_failure(&domain, code, &message) {
+            let (text, failed) =
+                tab.retry.failed(failed_uri, &|_| known, in_sight);
+            tab.failure = Some(text.to_string());
+            match failed {
+                search_core::dns_retry::Failed::Wait(wait) => Some(wait),
+                _ => None,
+            }
+        } else {
+            tab.retry.stop();
+            tab.failure =
+                Some(search_core::dns_retry::message_for(&domain, code, &message).to_string());
+            None
+        }
+    };
+    match wait {
+        Some(wait) => arm_retry_timer(state, tab_id, wait),
+        None => cancel_retry_timer(state, tab_id),
+    }
+    show_trouble(state, tab_id, split);
+}
+
 /// The requests every pane answers the same way: permissions,
 /// notifications, printing, certificate failures, the site's
 /// own icon, form submits, and HTTP authentication.
-fn wire_web_requests(state: &Shared, id: String, web: &WebView) {
+fn wire_web_requests(state: &Shared, id: String, web: &WebView, split: bool) {
+    {
+        // A page that never came: retries for a failed lookup,
+        // Trouble either way (see handle_load_failed).
+        let state_fail = state.clone();
+        let id_fail = id.clone();
+        web.connect_load_failed(move |_, _, failed_uri, error| {
+            handle_load_failed(&state_fail, &id_fail, split, failed_uri, error);
+            false
+        });
+    }
     {
         let state = state.clone();
         let id_perm = id.clone();
@@ -2338,12 +2612,17 @@ fn wire_web_requests(state: &Shared, id: String, web: &WebView) {
     }
     {
         // A form on its way out: let the script say what is in
-        // its boxes before the page goes.
+        // its boxes before the page goes. And tell the tab's
+        // retries where its frame is going, and how (DNSRetry):
+        // a form is never asked for again by itself.
+        let state_nav = state.clone();
+        let id_nav = id.clone();
         web.connect_decide_policy(move |web, decision, kind| {
             if kind == webkit6::PolicyDecisionType::NavigationAction {
                 if let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() {
                     if let Some(mut action) = nav.navigation_action() {
-                        if action.navigation_type() == webkit6::NavigationType::FormSubmitted {
+                        let nav_type = action.navigation_type();
+                        if nav_type == webkit6::NavigationType::FormSubmitted {
                             web.evaluate_javascript(
                                 "window.__officeForms && window.__officeForms.sent && window.__officeForms.sent();",
                                 None,
@@ -2351,6 +2630,35 @@ fn wire_web_requests(state: &Shared, id: String, web: &WebView) {
                                 None::<&gtk4::gio::Cancellable>,
                                 |_| {},
                             );
+                        }
+                        // The Trouble page itself navigates as
+                        // about:blank and must not end the tries;
+                        // only web addresses are tracked. (No
+                        // main-frame flag exists on the action, so
+                        // subframe navigations of the same kinds
+                        // are tracked too.)
+                        if nav_type != webkit6::NavigationType::Other {
+                            if let Some(request) = action.request() {
+                                if let Some(uri) = request.uri() {
+                                    let uri = uri.to_string();
+                                    if uri.starts_with("http://") || uri.starts_with("https://") {
+                                        let method = request
+                                            .http_method()
+                                            .map(|method| method.to_string());
+                                        let form = matches!(
+                                            nav_type,
+                                            webkit6::NavigationType::FormSubmitted
+                                                | webkit6::NavigationType::FormResubmitted
+                                        );
+                                        let mut tabs = state_nav.tabs.lock().unwrap();
+                                        if let Some(tab) =
+                                            tabs.iter_mut().find(|tab| tab.id == id_nav)
+                                        {
+                                            tab.retry.going_to(&uri, method.as_deref(), form);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2732,6 +3040,9 @@ fn add_tab_pinned(
                 if uri != "about:blank" {
                     clear_kept_session(&state, &id_load, web);
                 }
+                // A real page in place of a failed one ends the
+                // failure (the Trouble page commits about:blank).
+                page_committed(&state, &id_load, false, &uri);
             } else if event == webkit6::LoadEvent::Finished {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
@@ -2747,6 +3058,23 @@ fn add_tab_pinned(
                 };
                 if going_asleep {
                     return;
+                }
+                // The Trouble page finishing is not a page: it
+                // must not overwrite the tab's address or history.
+                {
+                    let tabs = state.tabs.lock().unwrap();
+                    let showing_trouble = tabs
+                        .iter()
+                        .find(|tab| tab.id == id_load)
+                        .map(|tab| {
+                            tab.trouble_showing
+                                && !tab.failure_split
+                                && (page_url.is_empty() || page_url == "about:blank")
+                        })
+                        .unwrap_or(false);
+                    if showing_trouble {
+                        return;
+                    }
                 }
                 {
                     let mut tabs = state.tabs.lock().unwrap();
@@ -2939,7 +3267,7 @@ fn add_tab_pinned(
     }
 
     wire_web_menu(state, id.clone(), &web);
-    wire_web_requests(state, id.clone(), &web);
+    wire_web_requests(state, id.clone(), &web, false);
     let pane = gtk4::Paned::new(Orientation::Horizontal);
     pane.set_wide_handle(true);
     pane.set_start_child(Some(&web));
@@ -2992,6 +3320,12 @@ fn add_tab_pinned(
         tls_bad: false,
         selection_text: String::new(),
         selection_at_ms: 0,
+        failure: None,
+        failed_at: None,
+        trouble_showing: false,
+        failure_split: false,
+        retry: search_core::dns_retry::Retry::default(),
+        retry_gen: 0,
         sent: None,
         named: None,
         veil_sheet: None,
@@ -7943,8 +8277,22 @@ fn build_ui(app: &Application) {
                 let prefs = state.prefs.lock().unwrap();
                 (prefs.search_template(), prefs.keywords.clone())
             };
+            let typed = entry.text().to_string();
             let target =
-                search_core::address::normalize_with_keywords(&entry.text(), &template, &keywords);
+                search_core::address::normalize_with_keywords(&typed, &template, &keywords);
+            // Typed without a scheme, sent as the field guessed
+            // it: a lookup failure here is a typo until the site
+            // is a known one (DNSRetry.typedGuess).
+            let guessed = !typed.contains("://")
+                && search_core::address::host_form(typed.trim()).is_some();
+            if guessed {
+                if let Some(current) = current_tab_id(&state) {
+                    let mut tabs = state.tabs.lock().unwrap();
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == current) {
+                        tab.retry.typed_guess(&target);
+                    }
+                }
+            }
             if let Some(web) = current_web(&state) {
                 web.load_uri(&target);
             }
@@ -8229,6 +8577,32 @@ fn build_ui(app: &Application) {
     // field focused they would never arrive.
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     window.add_controller(keys);
+
+    // The network changed or came back: every retry counting
+    // down, in sight, goes now (DNSRetry.networkChanged). The
+    // captive-portal watcher listens on the same monitor.
+    {
+        let state_net = state.clone();
+        let monitor = gtk4::gio::NetworkMonitor::default();
+        monitor.connect_network_changed(move |_, available| {
+            if !available {
+                return;
+            }
+            let waiting: Vec<String> = {
+                let tabs = state_net.tabs.lock().unwrap();
+                tabs.iter()
+                    .filter(|tab| tab.retry.timer_armed())
+                    .map(|tab| tab.id.clone())
+                    .collect()
+            };
+            for tab_id in waiting {
+                if tab_in_sight(&state_net, &tab_id) {
+                    cancel_retry_timer(&state_net, &tab_id);
+                    fire_retry(&state_net, &tab_id);
+                }
+            }
+        });
+    }
 
     // The sleeping sweep, once a minute: tabs left alone past
     // the chosen wait are put to sleep (see sweep_sleep).

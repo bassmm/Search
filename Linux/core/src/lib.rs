@@ -14,6 +14,7 @@ pub mod prefs;
 pub mod reader;
 pub mod bookmarks;
 pub mod curtain;
+pub mod dns_retry;
 pub mod dusk;
 pub mod history;
 pub mod import;

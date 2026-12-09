@@ -135,6 +135,15 @@ impl History {
         self.visits.get(&identity(url))
     }
 
+    /// Been to this host before, on any page: what DNSRetry asks
+    /// before trying a guessed address again.
+    pub fn known_host(&self, host: &str) -> bool {
+        let host = host.to_lowercase();
+        self.visits
+            .values()
+            .any(|visit| crate::prefs::host_of(&visit.url).as_deref() == Some(host.as_str()))
+    }
+
     /// Every visit, newest first, at most `limit`.
     pub fn all_by_last(&self, limit: usize) -> Vec<Visit> {
         let mut newest: Vec<&Visit> = self.visits.values().collect();
