@@ -153,6 +153,12 @@ struct TabState {
     // timer guard for them (bumped to cancel), as on the Mac.
     retry: search_core::dns_retry::Retry,
     retry_gen: u64,
+    // Shield: each pane's main-frame host as last navigated to,
+    // and whether the filters are on it right now.
+    shield_host: Option<String>,
+    shield_host_split: Option<String>,
+    shield_on: bool,
+    shield_on_split: bool,
     // A sign-in the page just sent, held until the next page
     // judges it (see settle_sign_in).
     sent: Option<SentSignIn>,
@@ -167,6 +173,25 @@ struct TabState {
     // Keeps a private tab's ephemeral session alive for the tab's life.
     #[allow(dead_code)]
     session: Option<NetworkSession>,
+}
+
+/// The custom filters' run-time state (CustomFilters on the
+/// Mac): what the lists came to, and the guards that keep one
+/// compile or refresh from answering over a newer one. The
+/// lists, attempts and My filters text themselves live in the
+/// preferences.
+#[derive(Default)]
+struct CustomState {
+    rule_count: usize,
+    skipped_count: usize,
+    trouble: Option<String>,
+    list_trouble: std::collections::HashMap<String, String>,
+    last_updated: std::collections::HashMap<String, u64>,
+    refreshing: bool,
+    compiling: bool,
+    revision: u64,
+    refresh_gen: u64,
+    updating: bool,
 }
 
 struct State {
@@ -201,7 +226,24 @@ struct State {
     tabs: Mutex<Vec<TabState>>,
     history: Mutex<History>,
     bookmarks: Mutex<Bookmarks>,
-    filter: Mutex<Option<UserContentFilter>>,
+    // Shield's compiled lists: the built-in one, and the user's
+    // own (with the store identifiers they were saved under).
+    shield_builtin: Mutex<Option<UserContentFilter>>,
+    shield_builtin_id: Mutex<Option<String>>,
+    shield_custom: Mutex<Vec<UserContentFilter>>,
+    shield_custom_ids: Mutex<Vec<String>>,
+    // The built-in list is being prepared; the first loads wait
+    // for it (at most a second, once per launch), as on the Mac.
+    shield_preparing: Mutex<bool>,
+    shield_settled: Mutex<bool>,
+    held_loads: Mutex<Vec<(String, bool, String)>>,
+    shield_trouble: Mutex<Option<String>>,
+    custom: Mutex<CustomState>,
+    // The settings Privacy page's live bits, while it is up:
+    // the paused-sites list and the custom filters' status line.
+    paused_box: Mutex<Option<GtkBox>>,
+    custom_status: Mutex<Option<Label>>,
+    filter_list_box: Mutex<Option<GtkBox>>,
     download_sessions: Mutex<Vec<NetworkSession>>,
     prefs: Mutex<Prefs>,
     prefs_path: PathBuf,
@@ -1459,40 +1501,997 @@ fn toggle_bookmark(state: &Shared) {
     refresh_bookmarks_bar(state);
 }
 
-fn compile_filter(state: &Shared) {
-    if !state.prefs.lock().unwrap().blocker_enabled {
-        return;
-    }
+fn shield_store() -> webkit6::UserContentFilterStore {
     let dir = search_core::paths::filters_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let store = webkit6::UserContentFilterStore::new(&dir.to_string_lossy());
+    webkit6::UserContentFilterStore::new(&dir.to_string_lossy())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The lists a pane runs while Shield is on for it: the
+/// built-in one, then the user's own while they are enabled.
+fn shield_filters(state: &Shared) -> Vec<UserContentFilter> {
+    let mut filters = Vec::new();
+    if let Some(builtin) = state.shield_builtin.lock().unwrap().clone() {
+        filters.push(builtin);
+    }
+    if state.prefs.lock().unwrap().custom_filters_enabled {
+        filters.extend(state.shield_custom.lock().unwrap().iter().cloned());
+    }
+    filters
+}
+
+/// Whether Shield runs on a pane: on, and not paused on its
+/// host (Shield.tune).
+fn shield_pane_on(state: &Shared, host: Option<&str>) -> bool {
+    let prefs = state.prefs.lock().unwrap();
+    if !prefs.blocker_enabled {
+        return false;
+    }
+    match host {
+        Some(host) => !search_core::shield::is_paused(&prefs.blocker_paused, host),
+        None => true,
+    }
+}
+
+/// Put the filters on one pane, or take them off: only when
+/// what should run changed, or when forced (a new set of lists
+/// was installed, and the old ones come off first).
+fn apply_shield_pane(state: &Shared, tab_id: &str, split: bool, force: bool) {
+    let (web, on, current) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let (host, current, web) = if split {
+            (
+                tab.shield_host_split.clone(),
+                tab.shield_on_split,
+                tab.split_web.clone(),
+            )
+        } else {
+            (tab.shield_host.clone(), tab.shield_on, Some(tab.web.clone()))
+        };
+        let on = shield_pane_on(state, host.as_deref());
+        (web, on, current)
+    };
+    if on == current && !force {
+        return;
+    }
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if split {
+                tab.shield_on_split = on;
+            } else {
+                tab.shield_on = on;
+            }
+        }
+    }
+    let Some(web) = web else { return };
+    if let Some(manager) = web.user_content_manager() {
+        manager.remove_all_filters();
+        if on {
+            for filter in shield_filters(state) {
+                manager.add_filter(&filter);
+            }
+        }
+    }
+}
+
+/// Retune every pane (Shield.apply): the lists changed, were
+/// paused, or Shield itself was turned on or off.
+fn apply_shield_all(state: &Shared) {
+    let panes: Vec<(String, bool)> = {
+        let tabs = state.tabs.lock().unwrap();
+        let mut out = Vec::new();
+        for tab in tabs.iter() {
+            out.push((tab.id.clone(), false));
+            if tab.split_web.is_some() {
+                out.push((tab.id.clone(), true));
+            }
+        }
+        out
+    };
+    for (tab_id, split) in panes {
+        apply_shield_pane(state, &tab_id, split, true);
+    }
+}
+
+/// A pane's main frame is going somewhere: remember its host
+/// and tune it (Shield.tune). The host is kept even while a
+/// list is still compiling.
+fn tune_shield_pane(state: &Shared, tab_id: &str, split: bool, uri: &str) {
+    let host = search_core::prefs::host_of(uri);
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if split {
+                tab.shield_host_split = host;
+            } else {
+                tab.shield_host = host;
+            }
+        }
+    }
+    apply_shield_pane(state, tab_id, split, false);
+}
+
+/// Load a pane's page, holding the first loads of the launch
+/// until the built-in list is ready — at most a second, once
+/// (Shield.whenReady). Later loads go at once.
+fn shield_load(state: &Shared, tab_id: &str, split: bool, url: &str) {
+    let hold = {
+        let settled = *state.shield_settled.lock().unwrap();
+        let preparing = *state.shield_preparing.lock().unwrap();
+        !settled && preparing
+    };
+    if hold {
+        state
+            .held_loads
+            .lock()
+            .unwrap()
+            .push((tab_id.to_string(), split, url.to_string()));
+    } else {
+        load_pane(state, tab_id, split, url);
+    }
+}
+
+fn load_pane(state: &Shared, tab_id: &str, split: bool, url: &str) {
+    let web = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if split {
+            tab.split_web.clone().unwrap_or_else(|| tab.web.clone())
+        } else {
+            tab.web.clone()
+        }
+    };
+    web.load_uri(url);
+}
+
+/// The first loads are held no longer: the list is ready, it
+/// failed, or the second is up.
+fn settle_release(state: &Shared) {
+    {
+        let mut settled = state.shield_settled.lock().unwrap();
+        if *settled {
+            return;
+        }
+        *settled = true;
+    }
+    *state.shield_preparing.lock().unwrap() = false;
+    let held: Vec<(String, bool, String)> =
+        std::mem::take(&mut *state.held_loads.lock().unwrap());
+    for (tab_id, split, url) in held {
+        load_pane(state, &tab_id, split, &url);
+    }
+}
+
+/// Compile the built-in list (Shield.compile): its identifier
+/// is the hash of its rules, as the dictionary order is not
+/// stable between launches.
+fn shield_compile_builtin(state: &Shared) {
+    if !state.prefs.lock().unwrap().blocker_enabled {
+        settle_release(state);
+        return;
+    }
+    *state.shield_preparing.lock().unwrap() = true;
     let json = search_core::shield::default_rules_json();
+    let identifier = format!("office-shield-{}", sha256_hex(json.as_bytes()));
     let source = gtk4::glib::Bytes::from(json.as_bytes());
-    let state_for_save = state.clone();
-    let store_for_save = store.clone();
-    store.remove(FILTER_ID, None::<&gtk4::gio::Cancellable>, move |_| {
-        let state_cb = state_for_save.clone();
-        store_for_save.save(FILTER_ID, &source, None::<&gtk4::gio::Cancellable>, move |result| {
-            match result {
-                Ok(filter) => {
-                    *state_cb.filter.lock().unwrap() = Some(filter.clone());
-                    let tabs = state_cb.tabs.lock().unwrap();
-                    for tab in tabs.iter() {
-                        if let Some(manager) = tab.web.user_content_manager() {
-                            manager.add_filter(&filter);
+    let store = shield_store();
+    let state_cb = state.clone();
+    // The starter list's old identifier goes too, once.
+    store.clone().remove(FILTER_ID, None::<&gtk4::gio::Cancellable>, move |_| {
+        let state_save = state_cb.clone();
+        let store_save = store.clone();
+        let identifier_save = identifier.clone();
+        store.save(
+            &identifier,
+            &source,
+            None::<&gtk4::gio::Cancellable>,
+            move |result| {
+                match result {
+                    Ok(filter) => {
+                        let previous = state_save
+                            .shield_builtin_id
+                            .lock()
+                            .unwrap()
+                            .replace(identifier_save.clone());
+                        *state_save.shield_builtin.lock().unwrap() = Some(filter);
+                        *state_save.shield_trouble.lock().unwrap() = None;
+                        if let Some(old) = previous {
+                            if old != identifier_save {
+                                store_save.remove(
+                                    &old,
+                                    None::<&gtk4::gio::Cancellable>,
+                                    |_| {},
+                                );
+                            }
                         }
+                        apply_shield_all(&state_save);
+                    }
+                    Err(error) => {
+                        let text = format!("{error}");
+                        eprintln!("content filter failed to compile: {text}");
+                        *state_save.shield_trouble.lock().unwrap() = Some(text);
                     }
                 }
-                Err(error) => eprintln!("content filter failed to compile: {error}"),
-            }
-        });
+                settle_release(&state_save);
+            },
+        );
     });
 }
 
-/// The folder a download in this session is offered first:
+/// Compile what is on: the built-in list, and the user's own
+/// while enabled. The first loads wait at most a second for
+/// the built-in list to be ready.
+fn compile_filter(state: &Shared) {
+    let enabled = state.prefs.lock().unwrap().blocker_enabled;
+    if !enabled {
+        settle_release(state);
+        return;
+    }
+    {
+        let settled = *state.shield_settled.lock().unwrap();
+        if !settled {
+            let state_wait = state.clone();
+            gtk4::glib::timeout_add_local_once(
+                std::time::Duration::from_secs(1),
+                move || settle_release(&state_wait),
+            );
+        }
+    }
+    shield_compile_builtin(state);
+    custom_compile(state);
+}
+
+/// Where subscription downloads are kept between runs
+/// (CustomFilters' cache folder).
+fn custom_cache_dir() -> std::path::PathBuf {
+    search_core::paths::data_dir().join("Shield Filters")
+}
+
+fn custom_cache_file(url: &str) -> std::path::PathBuf {
+    custom_cache_dir().join(sha256_hex(url.as_bytes()))
+}
+
+fn custom_cache_date(url: &str) -> Option<u64> {
+    let modified = std::fs::metadata(custom_cache_file(url)).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// The settings switch, told the moment it moves.
+fn custom_toggled(state: &Shared, on: bool) {
+    if on {
+        custom_start(state);
+    } else {
+        custom_set_enabled_off(state);
+    }
+}
+
+/// Switched on from Settings: compile what's cached, then
+/// look for list updates that are due.
+fn custom_start(state: &Shared) {
+    {
+        let lists = state.prefs.lock().unwrap().filter_lists.clone();
+        let mut custom = state.custom.lock().unwrap();
+        for list in &lists {
+            if let Some(date) = custom_cache_date(list) {
+                custom.last_updated.insert(list.clone(), date);
+            }
+        }
+    }
+    custom_compile(state);
+    custom_update(state, false);
+}
+
+/// Switched off: the custom lists come off every pane, and no
+/// refresh or compile answers over the switch.
+fn custom_set_enabled_off(state: &Shared) {
+    {
+        let mut custom = state.custom.lock().unwrap();
+        custom.revision += 1;
+        custom.refresh_gen += 1;
+        custom.updating = false;
+        custom.refreshing = false;
+        custom.compiling = false;
+    }
+    let old_ids: Vec<String> = {
+        let mut ids = state.shield_custom_ids.lock().unwrap();
+        std::mem::take(&mut *ids)
+    };
+    *state.shield_custom.lock().unwrap() = Vec::new();
+    let store = shield_store();
+    for id in old_ids {
+        store.remove(&id, None::<&gtk4::gio::Cancellable>, |_| {});
+    }
+    apply_shield_all(state);
+    refresh_custom_status(state);
+}
+
+/// Save My filters (Settings), and recompile.
+fn custom_save_my_filters(state: &Shared, text: &str) {
+    {
+        let mut prefs = state.prefs.lock().unwrap();
+        if prefs.my_filters == text {
+            return;
+        }
+        prefs.my_filters = text.to_string();
+        prefs.save(&state.prefs_path);
+    }
+    custom_compile(state);
+}
+
+/// Add a subscription (Settings): normalized, not already
+/// there. Returns whether it was added.
+fn custom_add_list(state: &Shared, text: &str) -> bool {
+    let Some(url) = search_core::filter_rules::subscription_url(text) else {
+        return false;
+    };
+    {
+        let mut prefs = state.prefs.lock().unwrap();
+        if prefs.filter_lists.contains(&url) {
+            return false;
+        }
+        prefs.filter_lists.push(url);
+        prefs.save(&state.prefs_path);
+    }
+    custom_compile(state);
+    custom_update(state, false);
+    true
+}
+
+/// Remove a subscription (Settings): its cache goes with it.
+fn custom_remove_list(state: &Shared, url: &str) {
+    {
+        let mut prefs = state.prefs.lock().unwrap();
+        prefs.filter_lists.retain(|list| list != url);
+        prefs.filter_attempts.remove(url);
+        prefs.save(&state.prefs_path);
+    }
+    {
+        let mut custom = state.custom.lock().unwrap();
+        custom.list_trouble.remove(url);
+        custom.last_updated.remove(url);
+    }
+    let _ = std::fs::remove_file(custom_cache_file(url));
+    custom_compile(state);
+    custom_schedule(state);
+}
+
+/// Compile the user's lists: My filters first, then each
+/// cached subscription, converted on a thread (a big list
+/// takes a while) and saved chunk by chunk. The last working
+/// set stays installed until every new chunk is ready.
+fn custom_compile(state: &Shared) {
+    let (enabled, my_filters, lists) = {
+        let prefs = state.prefs.lock().unwrap();
+        (
+            prefs.custom_filters_enabled,
+            prefs.my_filters.clone(),
+            prefs.filter_lists.clone(),
+        )
+    };
+    let gen = {
+        let mut custom = state.custom.lock().unwrap();
+        custom.revision += 1;
+        custom.revision
+    };
+    if !enabled {
+        return;
+    }
+    {
+        let mut custom = state.custom.lock().unwrap();
+        custom.compiling = true;
+    }
+    refresh_custom_status(state);
+    // (chunks, count, skipped) from the conversion thread.
+    let slot: Arc<
+        Mutex<Option<(Vec<(String, String)>, usize, usize)>>,
+    > = Arc::new(Mutex::new(None));
+    let slot_thread = slot.clone();
+    std::thread::spawn(move || {
+        let mut texts = vec![my_filters];
+        for url in &lists {
+            if let Ok(text) = std::fs::read_to_string(custom_cache_file(url)) {
+                texts.push(text);
+            }
+        }
+        let converted = search_core::filter_rules::convert(&texts.join("\n"));
+        let mut chunks: Vec<(String, String)> = Vec::new();
+        for (index, chunk) in converted.chunks.iter().enumerate() {
+            let json = serde_json::to_string(&serde_json::Value::Array(chunk.clone()))
+                .unwrap_or_else(|_| "[]".to_string());
+            let identifier = format!(
+                "office-shield-custom-{}-{}",
+                sha256_hex(json.as_bytes()),
+                index + 1
+            );
+            chunks.push((identifier, json));
+        }
+        *slot_thread.lock().unwrap() =
+            Some((chunks, converted.count, converted.skipped));
+    });
+    let state_done = state.clone();
+    gtk4::glib::timeout_add_local(
+        std::time::Duration::from_millis(100),
+        move || match slot.lock().unwrap().take() {
+            Some((chunks, count, skipped)) => {
+                custom_save_chunks(&state_done, gen, chunks, count, skipped, 0, Vec::new());
+                gtk4::glib::ControlFlow::Break
+            }
+            None => gtk4::glib::ControlFlow::Continue,
+        },
+    );
+}
+
+/// Save the converted chunks one at a time; a newer compile
+/// (a bumped revision) abandons the rest.
+fn custom_save_chunks(
+    state: &Shared,
+    gen: u64,
+    chunks: Vec<(String, String)>,
+    count: usize,
+    skipped: usize,
+    index: usize,
+    mut saved: Vec<UserContentFilter>,
+) {
+    if state.custom.lock().unwrap().revision != gen {
+        return;
+    }
+    if index >= chunks.len() {
+        custom_install(state, gen, chunks, count, skipped, saved);
+        return;
+    }
+    let (identifier, json) = &chunks[index];
+    let source = gtk4::glib::Bytes::from(json.as_bytes());
+    let store = shield_store();
+    let state_save = state.clone();
+    let chunks_save = chunks.clone();
+    let identifier_save = identifier.clone();
+    store.save(
+        identifier,
+        &source,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| match result {
+            Ok(filter) => {
+                saved.push(filter);
+                let _ = &identifier_save;
+                custom_save_chunks(
+                    &state_save,
+                    gen,
+                    chunks_save,
+                    count,
+                    skipped,
+                    index + 1,
+                    saved,
+                );
+            }
+            Err(error) => {
+                custom_compile_failed(&state_save, gen, &format!("{error}"));
+            }
+        },
+    );
+}
+
+/// Every chunk saved: the new set goes in, the counts are
+/// said, and identifiers no longer in use leave the store.
+fn custom_install(
+    state: &Shared,
+    gen: u64,
+    chunks: Vec<(String, String)>,
+    count: usize,
+    skipped: usize,
+    filters: Vec<UserContentFilter>,
+) {
+    if state.custom.lock().unwrap().revision != gen {
+        return;
+    }
+    let new_ids: Vec<String> = chunks.iter().map(|(id, _)| id.clone()).collect();
+    let old_ids = {
+        let mut ids = state.shield_custom_ids.lock().unwrap();
+        std::mem::replace(&mut *ids, new_ids.clone())
+    };
+    *state.shield_custom.lock().unwrap() = filters;
+    {
+        let mut custom = state.custom.lock().unwrap();
+        custom.rule_count = count;
+        custom.skipped_count = skipped;
+        custom.trouble = None;
+        custom.compiling = false;
+    }
+    let store = shield_store();
+    for old in old_ids {
+        if !new_ids.contains(&old) {
+            store.remove(&old, None::<&gtk4::gio::Cancellable>, |_| {});
+        }
+    }
+    apply_shield_all(state);
+    refresh_custom_status(state);
+}
+
+fn custom_compile_failed(state: &Shared, gen: u64, message: &str) {
+    let mut custom = state.custom.lock().unwrap();
+    if custom.revision != gen {
+        return;
+    }
+    custom.trouble = Some(message.to_string());
+    custom.compiling = false;
+    drop(custom);
+    refresh_custom_status(state);
+}
+
+/// The rules line in Settings, kept current while it is up:
+/// the count, and what is being said about refreshes.
+fn refresh_custom_status(state: &Shared) {
+    let Some(label) = state.custom_status.lock().unwrap().clone() else {
+        return;
+    };
+    let (text, detail) = {
+        let custom = state.custom.lock().unwrap();
+        let detail = custom.trouble.clone().or_else(|| {
+            if custom.refreshing {
+                Some("Updating subscriptions…".to_string())
+            } else if custom.compiling {
+                Some("Preparing filters, this can take a few minutes…".to_string())
+            } else {
+                None
+            }
+        });
+        (
+            format!("{} rules, {} skipped", custom.rule_count, custom.skipped_count),
+            detail,
+        )
+    };
+    label.set_text(&match detail {
+        Some(detail) => format!("{text}\n{detail}"),
+        None => text,
+    });
+}
+
+/// Refresh the subscriptions that are due (daily): compile
+/// from the cache first so a slow subscription never holds up
+/// the rules already available. One refresh at a time.
+fn custom_update(state: &Shared, force: bool) {
+    let (enabled, due) = {
+        let prefs = state.prefs.lock().unwrap();
+        let cutoff = now_ms() as f64 / 1000.0 - 86_400.0;
+        let due = prefs
+            .filter_lists
+            .iter()
+            .filter(|url| force || prefs.filter_attempts.get(*url).copied().unwrap_or(0.0) <= cutoff)
+            .cloned()
+            .collect::<Vec<String>>();
+        (prefs.custom_filters_enabled, due)
+    };
+    if !enabled {
+        return;
+    }
+    {
+        let mut custom = state.custom.lock().unwrap();
+        if custom.updating {
+            return;
+        }
+        if due.is_empty() {
+            drop(custom);
+            custom_schedule(state);
+            return;
+        }
+        custom.updating = true;
+        custom.refreshing = true;
+    }
+    // Each due list's attempt is written down before it goes
+    // out, as on the Mac.
+    {
+        let now = now_ms() as f64 / 1000.0;
+        let mut prefs = state.prefs.lock().unwrap();
+        for url in &due {
+            prefs.filter_attempts.insert(url.clone(), now);
+        }
+        prefs.save(&state.prefs_path);
+    }
+    refresh_custom_status(state);
+    let slot: Arc<Mutex<Option<Vec<(String, Result<(), String>)>>>> =
+        Arc::new(Mutex::new(None));
+    let slot_thread = slot.clone();
+    let due_thread = due.clone();
+    std::thread::spawn(move || {
+        let mut results = Vec::new();
+        for url in &due_thread {
+            results.push((url.clone(), custom_fetch_one(url)));
+        }
+        *slot_thread.lock().unwrap() = Some(results);
+    });
+    let state_done = state.clone();
+    gtk4::glib::timeout_add_local(
+        std::time::Duration::from_millis(200),
+        move || match slot.lock().unwrap().take() {
+            Some(results) => {
+                let mut changed = false;
+                {
+                    let mut custom = state_done.custom.lock().unwrap();
+                    custom.updating = false;
+                    custom.refreshing = false;
+                    let now = now_ms() / 1000;
+                    for (url, result) in &results {
+                        match result {
+                            Ok(()) => {
+                                changed = true;
+                                custom.last_updated.insert(url.clone(), now);
+                                custom.list_trouble.remove(url);
+                            }
+                            Err(message) => {
+                                custom
+                                    .list_trouble
+                                    .insert(url.clone(), message.clone());
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    custom_compile(&state_done);
+                }
+                custom_schedule(&state_done);
+                refresh_custom_status(&state_done);
+                gtk4::glib::ControlFlow::Break
+            }
+            None => gtk4::glib::ControlFlow::Continue,
+        },
+    );
+}
+
+/// One subscription down: fetched, checked, and written to the
+/// cache atomically. The errors are CustomFilters' words.
+fn custom_fetch_one(url: &str) -> Result<(), String> {
+    let bytes = https_get(url)?;
+    if bytes.len() > 50_000_000 {
+        return Err("Filter lists can be up to 50 MB".to_string());
+    }
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err("The list isn't UTF-8 text".to_string());
+    }
+    let dir = custom_cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{e}"))?;
+    let file = custom_cache_file(url);
+    let tmp = dir.join("downloading");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("{e}"))?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("{e}"))
+}
+
+/// The next refresh, a day at most from the earliest attempt.
+fn custom_schedule(state: &Shared) {
+    let gen = {
+        let mut custom = state.custom.lock().unwrap();
+        custom.refresh_gen += 1;
+        custom.refresh_gen
+    };
+    let wait_secs: Option<u64> = {
+        let prefs = state.prefs.lock().unwrap();
+        if !prefs.custom_filters_enabled || prefs.filter_lists.is_empty() {
+            return;
+        }
+        let earliest = prefs
+            .filter_lists
+            .iter()
+            .map(|url| prefs.filter_attempts.get(url).copied().unwrap_or(0.0))
+            .fold(f64::INFINITY, f64::min);
+        let now = now_ms() as f64 / 1000.0;
+        let wait = (earliest + 86_400.0 - now).clamp(0.0, 86_400.0);
+        Some(wait as u64)
+    };
+    let Some(wait) = wait_secs else { return };
+    let state_after = state.clone();
+    gtk4::glib::timeout_add_local_once(
+        std::time::Duration::from_secs(wait),
+        move || {
+            if state_after.custom.lock().unwrap().refresh_gen == gen {
+                custom_update(&state_after, false);
+            }
+        },
+    );
+}
+
+const HTTPS_REFUSED: &str = "The server refused the HTTPS download";
+const HTTPS_TOO_LARGE: &str = "Filter lists can be up to 50 MB";
+
+/// One HTTPS GET of a subscription address: redirects only to
+/// other subscription addresses, 2xx only, 50 MB at most.
+/// Written out because gio has no HTTP client; the lists are
+/// plain text over HTTP/1.1 (chunked or content-length).
+fn https_get(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let mut current = url.to_string();
+    for _ in 0..10 {
+        let (host, port, path) = https_parts(&current).ok_or(HTTPS_REFUSED)?;
+        let stream = https_connect(&host, port)?;
+        let connector =
+            native_tls::TlsConnector::new().map_err(|_| HTTPS_REFUSED.to_string())?;
+        let mut tls = connector
+            .connect(&host, stream)
+            .map_err(|_| HTTPS_REFUSED.to_string())?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Search\r\n\
+             Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes())
+            .map_err(|_| HTTPS_REFUSED.to_string())?;
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => {
+                    raw.extend_from_slice(&buf[..read]);
+                    if raw.len() > 50_000_000 {
+                        return Err(HTTPS_TOO_LARGE.to_string());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|word| word.parse().ok())
+            .ok_or(HTTPS_REFUSED)?;
+        let header = |name: &str| -> Option<String> {
+            text.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.trim().eq_ignore_ascii_case(name) {
+                    Some(value.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        if [301, 302, 303, 307, 308].contains(&status) {
+            let location = header("location").ok_or(HTTPS_REFUSED)?;
+            let absolute = resolve_redirect(&current, &location);
+            current = search_core::filter_rules::subscription_url(&absolute)
+                .ok_or(HTTPS_REFUSED)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(HTTPS_REFUSED.to_string());
+        }
+        let body_start = text.find("\r\n\r\n").map(|at| at + 4).unwrap_or(text.len());
+        let body = &raw[body_start..];
+        if header("transfer-encoding")
+            .map(|value| value.to_lowercase().contains("chunked"))
+            .unwrap_or(false)
+        {
+            return decode_chunked(body).ok_or(HTTPS_REFUSED.to_string());
+        }
+        return Ok(body.to_vec());
+    }
+    Err(HTTPS_REFUSED.to_string())
+}
+
+fn https_parts(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let close = inner.find(']')?;
+        let host = &inner[..close];
+        let tail = &inner[close + 1..];
+        let port = if tail.is_empty() {
+            443
+        } else {
+            tail.strip_prefix(':')?.parse().ok()?
+        };
+        (host.to_string(), port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host.to_string(), port.parse().ok()?),
+            None => (authority.to_string(), 443),
+        }
+    };
+    let mut path = rest[authority_end..].to_string();
+    if path.is_empty() {
+        path = "/".to_string();
+    } else if path.starts_with('?') {
+        path = format!("/{path}");
+    }
+    Some((host, port, path))
+}
+
+fn https_connect(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
+    use std::net::ToSocketAddrs;
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| HTTPS_REFUSED.to_string())?;
+    let addr = addrs.next().ok_or(HTTPS_REFUSED)?;
+    let stream = std::net::TcpStream::connect_timeout(
+        &addr,
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|_| HTTPS_REFUSED.to_string())?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+    Ok(stream)
+}
+
+fn resolve_redirect(current: &str, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_string();
+    }
+    let origin_end = current
+        .get(9..)
+        .and_then(|tail| tail.find('/').map(|at| at + 9))
+        .unwrap_or(current.len());
+    if let Some(rest) = location.strip_prefix('/') {
+        format!("{}/{}", &current[..origin_end], rest)
+    } else {
+        format!("{current}{location}")
+    }
+}
+
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.trim().split(';').next()?, 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
 /// its space's own when set, else Settings', else ~/Downloads.
 /// A session no space claims (the default store) is the first
 /// space's.
+/// The paused-sites list in Settings, rebuilt from the
+/// preferences (ShieldSettings' ForEach).
+fn rebuild_paused_list(state: &Shared) {
+    let Some(box_) = state.paused_box.lock().unwrap().clone() else {
+        return;
+    };
+    clear_box(&box_);
+    let paused = {
+        let prefs = state.prefs.lock().unwrap();
+        let mut sites = prefs.blocker_paused.clone();
+        sites.sort();
+        sites
+    };
+    for host in paused {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let label = Label::new(Some(&host));
+        label.set_hexpand(true);
+        label.set_xalign(0.0);
+        let remove = Button::with_label("Remove");
+        remove.add_css_class("search-door");
+        remove.set_tooltip_text(Some(&format!("Remove {host} from sites Shield is off for")));
+        {
+            let state_remove = state.clone();
+            let host_remove = host.clone();
+            remove.connect_clicked(move |_| {
+                {
+                    let mut prefs = state_remove.prefs.lock().unwrap();
+                    search_core::shield::pause(&mut prefs.blocker_paused, &host_remove, false);
+                    prefs.save(&state_remove.prefs_path);
+                }
+                apply_shield_all(&state_remove);
+                rebuild_paused_list(&state_remove);
+            });
+        }
+        row.append(&label);
+        row.append(&remove);
+        box_.append(&row);
+    }
+}
+
+/// The subscription list in Settings, rebuilt from the
+/// preferences and the last looks' answers.
+fn rebuild_filter_list(state: &Shared) {
+    let Some(box_) = state.filter_list_box.lock().unwrap().clone() else {
+        return;
+    };
+    clear_box(&box_);
+    let lists = state.prefs.lock().unwrap().filter_lists.clone();
+    for url in lists {
+        let (status, trouble) = {
+            let custom = state.custom.lock().unwrap();
+            (
+                custom.last_updated.get(&url).copied(),
+                custom.list_trouble.get(&url).cloned(),
+            )
+        };
+        let status_text = match (trouble, status) {
+            (Some(trouble), Some(date)) => {
+                format!("{trouble}. Last updated {}", format_epoch(date))
+            }
+            (Some(trouble), None) => trouble,
+            (None, Some(date)) => format!("Last updated {}", format_epoch(date)),
+            (None, None) => String::new(),
+        };
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let label = Label::new(Some(&url));
+        label.set_hexpand(true);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        let status_label = Label::new(Some(&status_text));
+        status_label.add_css_class("search-settings-caption");
+        let remove = Button::with_label("Remove");
+        remove.add_css_class("search-door");
+        remove.set_tooltip_text(Some(&format!("Remove subscription {url}")));
+        {
+            let state_remove = state.clone();
+            let url_remove = url.clone();
+            remove.connect_clicked(move |_| {
+                custom_remove_list(&state_remove, &url_remove);
+                rebuild_filter_list(&state_remove);
+            });
+        }
+        row.append(&label);
+        row.append(&status_label);
+        row.append(&remove);
+        box_.append(&row);
+    }
+}
+
+/// An epoch second as an abbreviated date and short time, as
+/// the Mac formats a list's last update.
+fn format_epoch(secs: u64) -> String {
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let hour24 = tod / 3600;
+    let minute = (tod % 3600) / 60;
+    let (hour, suffix) = if hour24 == 0 {
+        (12, "AM")
+    } else if hour24 < 12 {
+        (hour24, "AM")
+    } else if hour24 == 12 {
+        (12, "PM")
+    } else {
+        (hour24 - 12, "PM")
+    };
+    format!(
+        "{} {}, {} at {}:{:02} {}",
+        MONTHS[(month - 1) as usize],
+        day,
+        year,
+        hour,
+        minute,
+        suffix
+    )
+}
+
 fn downloads_folder_for(state: &Shared, session: &NetworkSession) -> std::path::PathBuf {
     let space_folder = {
         let spaces = state.spaces.lock().unwrap();
@@ -1915,11 +2914,6 @@ fn attach_split(state: &Shared, tab_id: &str, url: &str, load_now: bool, focus_p
         };
         (partner, tab.pane.clone())
     };
-    if let Some(filter) = state.filter.lock().unwrap().clone() {
-        if let Some(manager) = partner.user_content_manager() {
-            manager.add_filter(&filter);
-        }
-    }
     if let Some(session) = partner.network_session() {
         wire_downloads(state, &session);
     }
@@ -1934,8 +2928,9 @@ fn attach_split(state: &Shared, tab_id: &str, url: &str, load_now: bool, focus_p
             tab.split_loaded = load_now;
         }
     }
+    tune_shield_pane(state, tab_id, true, url);
     if load_now && !url.is_empty() && url != "about:blank" {
-        partner.load_uri(url);
+        shield_load(state, tab_id, true, url);
     }
 }
 
@@ -2048,8 +3043,8 @@ fn select_tab(state: &Shared, id: &str) {
         (tab.row.clone(), front, needs_load, split_load)
     };
     state.list.select_row(Some(&row));
-    if let Some((partner, partner_url)) = split_load {
-        partner.load_uri(&partner_url);
+    if let Some((_, partner_url)) = split_load {
+        shield_load(state, id, true, &partner_url);
     }
     if needs_load && !url.is_empty() && url != "about:blank" {
         let primary = {
@@ -2074,7 +3069,7 @@ fn select_tab(state: &Shared, id: &str) {
         if let Some(web) = primary {
             if !primary_url.is_empty() && primary_url != "about:blank" {
                 arm_kept_session(state, id, &web);
-                web.load_uri(&primary_url);
+                shield_load(state, id, false, &primary_url);
             }
         }
     }
@@ -2976,6 +3971,10 @@ fn wire_web_requests(state: &Shared, id: String, web: &WebView, split: bool) {
                                         {
                                             tab.retry.going_to(&uri, method.as_deref(), form);
                                         }
+                                        drop(tabs);
+                                        // Shield tunes the pane for
+                                        // its new host (Shield.tune).
+                                        tune_shield_pane(&state_nav, &id_nav, split, &uri);
                                     }
                                 }
                             }
@@ -3109,11 +4108,6 @@ fn add_tab_pinned(
     } else {
         (WebView::new(), None)
     };
-    if let Some(filter) = state.filter.lock().unwrap().clone() {
-        if let Some(manager) = web.user_content_manager() {
-            manager.add_filter(&filter);
-        }
-    }
     if let Some(tab_session) = &session {
         wire_downloads(state, tab_session);
     } else if let Some(default_session) = web.network_session() {
@@ -3658,6 +4652,10 @@ fn add_tab_pinned(
         failure_split: false,
         retry: search_core::dns_retry::Retry::default(),
         retry_gen: 0,
+        shield_host: None,
+        shield_host_split: None,
+        shield_on: false,
+        shield_on_split: false,
         sent: None,
         named: None,
         veil_sheet: None,
@@ -3671,6 +4669,7 @@ fn add_tab_pinned(
         // the tab is first shown, like a dormant tab.
         attach_split(state, &id, split_url, false, false);
     }
+    tune_shield_pane(state, &id, false, url);
     if load_now {
         select_tab(state, &id);
         {
@@ -3679,7 +4678,7 @@ fn add_tab_pinned(
                 tab.loaded = true;
             }
         }
-        web.load_uri(url);
+        shield_load(state, &id, false, url);
     }
     save_session(state);
     id
@@ -4226,13 +5225,9 @@ fn set_blocker_enabled(state: &Shared, enabled: bool) {
     if enabled {
         compile_filter(state);
     } else {
-        *state.filter.lock().unwrap() = None;
-        let tabs = state.tabs.lock().unwrap();
-        for tab in tabs.iter() {
-            if let Some(manager) = tab.web.user_content_manager() {
-                manager.remove_all_filters();
-            }
-        }
+        // Off everywhere at once, on the next request (Shield).
+        apply_shield_all(state);
+        settle_release(state);
     }
 }
 
@@ -4513,7 +5508,13 @@ fn open_settings(state: &Shared) {
         });
     }
     appearance.append(&card);
-    stack.add_named(&appearance, Some("appearance"));
+    // Pages scroll when they outgrow the window (Privacy did).
+    let appearance_scroll = gtk4::ScrolledWindow::builder()
+        .child(&appearance)
+        .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .build();
+    stack.add_named(&appearance_scroll, Some("appearance"));
     for (button, look) in [
         (&light_b, Look::Light),
         (&dark_b, Look::Dark),
@@ -4897,7 +5898,12 @@ fn open_settings(state: &Shared) {
             Propagation::Proceed
         });
     }
-    stack.add_named(&general, Some("general"));
+    let general_scroll = gtk4::ScrolledWindow::builder()
+        .child(&general)
+        .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .build();
+    stack.add_named(&general_scroll, Some("general"));
     {
         let state = state.clone();
         let custom_entry = custom_entry.clone();
@@ -4939,13 +5945,6 @@ fn open_settings(state: &Shared) {
     row.append(&row_label);
     row.append(&switch);
     card.append(&row);
-    let note = Label::new(Some(
-        "Starter list today. Full lists and per-site pauses come later.",
-    ));
-    note.add_css_class("search-settings-caption");
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    card.append(&note);
     {
         let prefs = state.prefs.lock().unwrap();
         let (offer, fill, notifications, captive) = (
@@ -4996,6 +5995,170 @@ fn open_settings(state: &Shared) {
             captive_toggled,
         );
     }
+    // Shield's sites and lists (ShieldSettings on the Mac).
+    {
+        let caption = |text: &str| -> Label {
+            let label = Label::new(Some(text));
+            label.add_css_class("search-settings-caption");
+            label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_margin_top(10);
+            label
+        };
+        card.append(&caption("Sites it's off for"));
+        card.append(&caption("Includes subdomains. Open pages change when reloaded."));
+        let paused_box = GtkBox::new(Orientation::Vertical, 2);
+        *state.paused_box.lock().unwrap() = Some(paused_box.clone());
+        card.append(&paused_box);
+        rebuild_paused_list(state);
+        let add_row = GtkBox::new(Orientation::Horizontal, 8);
+        let site_entry = Entry::new();
+        site_entry.set_placeholder_text(Some("example.com"));
+        site_entry.set_size_request(145, -1);
+        let site_add = Button::with_label("Add");
+        site_add.add_css_class("search-door");
+        add_row.append(&site_entry);
+        add_row.append(&site_add);
+        card.append(&add_row);
+        let add_site = |state: &Shared, entry: &Entry| {
+            let text = entry.text().to_string();
+            if let Some(host) = search_core::shield::normalized_host(&text) {
+                let mut prefs = state.prefs.lock().unwrap();
+                search_core::shield::pause(&mut prefs.blocker_paused, &host, true);
+                prefs.save(&state.prefs_path);
+                drop(prefs);
+                entry.set_text("");
+                apply_shield_all(state);
+                rebuild_paused_list(state);
+            }
+        };
+        {
+            let state_add = state.clone();
+            let entry_add = site_entry.clone();
+            site_add.connect_clicked(move |_| add_site(&state_add, &entry_add));
+        }
+        {
+            let state_add = state.clone();
+            let entry_add = site_entry.clone();
+            site_entry.connect_activate(move |_| add_site(&state_add, &entry_add));
+        }
+
+        let custom_initial = state.prefs.lock().unwrap().custom_filters_enabled;
+        settings_toggle_row(
+            &card,
+            "Use my own filters",
+            custom_initial,
+            state,
+            |prefs, on| {
+                prefs.custom_filters_enabled = on;
+            },
+            custom_toggled,
+        );
+        card.append(&caption(
+            "Add rules and filter lists in uBlock Origin or Adblock Plus syntax.",
+        ));
+        if custom_initial {
+            let my_filters_header = GtkBox::new(Orientation::Horizontal, 8);
+            my_filters_header.set_margin_top(10);
+            let my_filters_label = Label::new(Some("My filters"));
+            my_filters_label.set_hexpand(true);
+            my_filters_label.set_xalign(0.0);
+            let save_filters = Button::with_label("Save");
+            save_filters.add_css_class("search-door");
+            save_filters.set_sensitive(false);
+            my_filters_header.append(&my_filters_label);
+            my_filters_header.append(&save_filters);
+            card.append(&my_filters_header);
+
+            let buffer = gtk4::TextBuffer::new(None);
+            let my_filters_text = state.prefs.lock().unwrap().my_filters.clone();
+            buffer.set_text(&my_filters_text);
+            let text_view = gtk4::TextView::with_buffer(&buffer);
+            text_view.add_css_class("search-mono");
+            let scrolled = gtk4::ScrolledWindow::builder()
+                .child(&text_view)
+                .min_content_height(100)
+                .build();
+            scrolled.set_size_request(-1, 100);
+            card.append(&scrolled);
+            card.append(&caption(
+                "Enter one filter per line. Exceptions apply to custom filters only. \
+                 Use Sites it's off for to turn off all Shield blocking for a site.",
+            ));
+            {
+                let state_watch = state.clone();
+                let save_watch = save_filters.clone();
+                buffer.connect_changed(move |buffer| {
+                    let saved = state_watch.prefs.lock().unwrap().my_filters.clone();
+                    let (start, end) = buffer.bounds();
+                    save_watch.set_sensitive(buffer.text(&start, &end, false) != saved.as_str());
+                });
+            }
+            {
+                let state_save = state.clone();
+                let buffer_save = buffer.clone();
+                save_filters.connect_clicked(move |_| {
+                    let (start, end) = buffer_save.bounds();
+                    let text = buffer_save.text(&start, &end, false).to_string();
+                    custom_save_my_filters(&state_save, &text);
+                });
+            }
+
+            card.append(&caption("Filter subscriptions"));
+            card.append(&caption("Add an HTTPS filter list URL."));
+            let sub_row = GtkBox::new(Orientation::Horizontal, 8);
+            let sub_entry = Entry::new();
+            sub_entry.set_hexpand(true);
+            sub_entry.set_placeholder_text(Some("https://example.com/filters.txt"));
+            let sub_add = Button::with_label("Add");
+            sub_add.add_css_class("search-door");
+            sub_row.append(&sub_entry);
+            sub_row.append(&sub_add);
+            card.append(&sub_row);
+            let add_subscription = |state: &Shared, entry: &Entry| {
+                let text = entry.text().to_string();
+                if custom_add_list(state, &text) {
+                    entry.set_text("");
+                }
+                rebuild_filter_list(state);
+            };
+            {
+                let state_sub = state.clone();
+                let entry_sub = sub_entry.clone();
+                sub_add.connect_clicked(move |_| add_subscription(&state_sub, &entry_sub));
+            }
+            {
+                let state_sub = state.clone();
+                let entry_sub = sub_entry.clone();
+                sub_entry.connect_activate(move |_| add_subscription(&state_sub, &entry_sub));
+            }
+            let filter_list_box = GtkBox::new(Orientation::Vertical, 2);
+            *state.filter_list_box.lock().unwrap() = Some(filter_list_box.clone());
+            card.append(&filter_list_box);
+            rebuild_filter_list(state);
+
+            let rules_row = GtkBox::new(Orientation::Horizontal, 8);
+            rules_row.set_margin_top(8);
+            let status_label = Label::new(None);
+            status_label.set_hexpand(true);
+            status_label.set_xalign(0.0);
+            status_label.set_wrap(true);
+            *state.custom_status.lock().unwrap() = Some(status_label.clone());
+            let update_now = Button::with_label("Update now");
+            update_now.add_css_class("search-door");
+            update_now.set_sensitive(
+                !state.prefs.lock().unwrap().filter_lists.is_empty(),
+            );
+            {
+                let state_update = state.clone();
+                update_now.connect_clicked(move |_| custom_update(&state_update, true));
+            }
+            rules_row.append(&status_label);
+            rules_row.append(&update_now);
+            card.append(&rules_row);
+            refresh_custom_status(state);
+        }
+    }
     let passwords_button = Button::with_label("Passwords…");
     passwords_button.add_css_class("search-door");
     passwords_button.set_halign(gtk4::Align::Start);
@@ -5034,7 +6197,12 @@ fn open_settings(state: &Shared) {
     }
     card.append(&clear_button);
     privacy.append(&card);
-    stack.add_named(&privacy, Some("privacy"));
+    let privacy_scroll = gtk4::ScrolledWindow::builder()
+        .child(&privacy)
+        .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .build();
+    stack.add_named(&privacy_scroll, Some("privacy"));
     {
         let state = state.clone();
         switch.connect_state_set(move |_, on| {
@@ -7324,12 +8492,21 @@ fn build_card(state: &Shared, tab_id: &str, page: CardPage) -> GtkBox {
                         {
                             let mut prefs = state_block.prefs.lock().unwrap();
                             if on {
-                                prefs.blocker_paused.retain(|paused| paused != &host_block);
-                            } else if !prefs.blocker_paused.contains(&host_block) {
-                                prefs.blocker_paused.push(host_block.clone());
+                                search_core::shield::resume_on(
+                                    &mut prefs.blocker_paused,
+                                    &host_block,
+                                );
+                            } else {
+                                search_core::shield::pause(
+                                    &mut prefs.blocker_paused,
+                                    &host_block,
+                                    true,
+                                );
                             }
                             prefs.save(&state_block.prefs_path);
                         }
+                        apply_shield_all(&state_block);
+                        rebuild_paused_list(&state_block);
                         if let Some(web) = tab_web(&state_block, &id_block) {
                             web.reload();
                         }
@@ -8588,7 +9765,18 @@ fn build_ui(app: &Application) {
         tabs: Mutex::new(Vec::new()),
         history: Mutex::new(History::load(&search_core::paths::history_file())),
         bookmarks: Mutex::new(Bookmarks::load(&search_core::paths::bookmarks_file())),
-        filter: Mutex::new(None),
+        shield_builtin: Mutex::new(None),
+        shield_builtin_id: Mutex::new(None),
+        shield_custom: Mutex::new(Vec::new()),
+        shield_custom_ids: Mutex::new(Vec::new()),
+        shield_preparing: Mutex::new(false),
+        shield_settled: Mutex::new(false),
+        held_loads: Mutex::new(Vec::new()),
+        shield_trouble: Mutex::new(None),
+        custom: Mutex::new(CustomState::default()),
+        paused_box: Mutex::new(None),
+        custom_status: Mutex::new(None),
+        filter_list_box: Mutex::new(None),
         download_sessions: Mutex::new(Vec::new()),
         prefs: Mutex::new(initial_prefs),
         prefs_path: search_core::paths::prefs_file(),
@@ -9077,6 +10265,11 @@ fn build_ui(app: &Application) {
     refresh_completion(&state);
     refresh_bookmarks_bar(&state);
     compile_filter(&state);
+    // Subscriptions that are due refresh in the background;
+    // the cached rules above already cover the first loads.
+    if state.prefs.lock().unwrap().custom_filters_enabled {
+        custom_update(&state, false);
+    }
 
     // Restore last time's tabs dormant, as the Mac app does: only the
     // page in front loads now, the rest load when first shown.

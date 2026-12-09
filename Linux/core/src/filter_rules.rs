@@ -196,6 +196,60 @@ pub fn convert(text: &str) -> Converted {
     }
 }
 
+/// A filter subscription address as written, normalized
+/// (`CustomFilters.subscriptionURL`): HTTPS only, host lowered,
+/// no fragment, the default port dropped, an empty path read as
+/// the server's root. Anything else is refused.
+pub fn subscription_url(text: &str) -> Option<String> {
+    let value = text.trim();
+    let (scheme, rest) = value.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let close = inner.find(']')?;
+        let host = &inner[..close];
+        let tail = &inner[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        (format!("[{}]", host.to_lowercase()), port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (
+                host.to_lowercase(),
+                Some(port.parse::<u16>().ok()?),
+            ),
+            None => (authority.to_lowercase(), None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let mut tail = &rest[authority_end..];
+    if let Some(hash) = tail.find('#') {
+        tail = &tail[..hash];
+    }
+    let path = if tail.is_empty() {
+        "/".to_string()
+    } else if let Some(query) = tail.strip_prefix('?') {
+        format!("/?{query}")
+    } else {
+        tail.to_string()
+    };
+    Some(match port {
+        Some(443) | None => format!("https://{host}{path}"),
+        Some(port) => format!("https://{host}:{port}{path}"),
+    })
+}
+
 fn is_unsupported_cosmetic(line: &str) -> bool {
     ["#@#", "#?#", "#$#", "#%#", "#@?#", "#@$#", "#@%#"]
         .iter()
@@ -708,6 +762,35 @@ mod tests {
             "https://example.com/ads/a/pixel.js?x"
         ));
         assert!(matches(&patterns[1..], "https://example.com/asset20.png"));
+    }
+
+    #[test]
+    fn subscription_addresses_are_https_only_and_normalized() {
+        assert_eq!(
+            subscription_url("https://Filters.Example.COM/list.txt"),
+            Some("https://filters.example.com/list.txt".into())
+        );
+        assert_eq!(
+            subscription_url("  https://example.com:443/a#frag  "),
+            Some("https://example.com/a".into())
+        );
+        assert_eq!(
+            subscription_url("https://example.com:8443/a"),
+            Some("https://example.com:8443/a".into())
+        );
+        assert_eq!(
+            subscription_url("https://example.com"),
+            Some("https://example.com/".into())
+        );
+        assert_eq!(
+            subscription_url("https://example.com?x=1"),
+            Some("https://example.com/?x=1".into())
+        );
+        assert_eq!(subscription_url("http://example.com/list.txt"), None);
+        assert_eq!(subscription_url("https://user@example.com/list.txt"), None);
+        assert_eq!(subscription_url("https://user:pw@example.com/list.txt"), None);
+        assert_eq!(subscription_url("example.com/list.txt"), None);
+        assert_eq!(subscription_url(""), None);
     }
 
     #[test]

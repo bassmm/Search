@@ -817,7 +817,8 @@ fn widget_rules() -> &'static str {
      button.search-portal-open { background-color: @search-ink; color: @search-ground; \
        border-radius: 999px; padding: 5px 11px; font-size: 12px; border: none; }\
      button.search-portal-dismiss { background: transparent; color: @search-muted; \
-       border-radius: 999px; padding: 0px; min-width: 18px; min-height: 18px; border: none; }\n\
+       border-radius: 999px; padding: 0px; min-width: 18px; min-height: 18px; border: none; }\
+     textview.search-mono text { font-family: monospace; font-size: 12px; }\n\
      entry.search-entry-plain { background: transparent; border: none; box-shadow: none; \
        outline: none; color: @search-ink; min-height: 28px; font-size: 13px; }\n\
      entry.search-entry-plain:focus-within { background: transparent; border: none; outline: none; }\n\

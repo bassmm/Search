@@ -12,4 +12,5 @@ serde_json = "1"
 # The captive-portal look's https leg: a real TLS handshake to a
 # fixed address, whose certificate is the whole question.
 native-tls = "0.2"
+sha2 = "0.10"
 search-core = { path = "../core" }

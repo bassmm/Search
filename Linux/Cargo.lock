@@ -1014,6 +1014,7 @@ dependencies = [
  "native-tls",
  "search-core",
  "serde_json",
+ "sha2",
  "webkit6",
 ]
 

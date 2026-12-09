@@ -53,6 +53,23 @@ pub struct Prefs {
     /// there is no watcher and no request.
     #[serde(default)]
     pub captive_portals: bool,
+    /// Whether your own filter lists are compiled and enforced
+    /// (Settings › Privacy on the Mac, `shield.custom`). Off
+    /// unless turned on.
+    #[serde(default)]
+    pub custom_filters_enabled: bool,
+    /// Lines written in Settings under My filters, in uBlock
+    /// Origin or Adblock Plus syntax (`shield.myFilters`).
+    #[serde(default)]
+    pub my_filters: String,
+    /// Filter subscription addresses (HTTPS only), as written
+    /// (`shield.lists`).
+    #[serde(default)]
+    pub filter_lists: Vec<String>,
+    /// When each subscription was last attempted, epoch seconds
+    /// (`shield.listAttempts`): a list is refreshed daily.
+    #[serde(default)]
+    pub filter_attempts: std::collections::BTreeMap<String, f64>,
     /// Whether a sign-in that took is offered a kept password
     /// (Settings › Passwords on the Mac).
     #[serde(default = "default_true")]
@@ -126,6 +143,10 @@ impl Default for Prefs {
             zoom: Default::default(),
             site_notifications: true,
             captive_portals: false,
+            custom_filters_enabled: false,
+            my_filters: String::new(),
+            filter_lists: Vec::new(),
+            filter_attempts: Default::default(),
             passwords_offer: true,
             passwords_fill: true,
             password_never: Vec::new(),
@@ -350,6 +371,12 @@ mod tests {
             zoom: Default::default(),
             site_notifications: true,
             captive_portals: true,
+            custom_filters_enabled: true,
+            my_filters: "||ads.example.com^\n##.sponsored".into(),
+            filter_lists: vec!["https://filters.example.com/list.txt".into()],
+            filter_attempts: [("https://filters.example.com/list.txt".into(), 1234.5)]
+                .into_iter()
+                .collect(),
             passwords_offer: true,
             passwords_fill: true,
             password_never: Vec::new(),
