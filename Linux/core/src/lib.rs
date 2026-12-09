@@ -11,6 +11,7 @@ pub mod design;
 pub mod downloads;
 pub mod email_typo;
 pub mod engine;
+pub mod filter_rules;
 pub mod prefs;
 pub mod reader;
 pub mod bookmarks;
