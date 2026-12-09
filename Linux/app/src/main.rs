@@ -5230,6 +5230,35 @@ fn add_tab_pinned(
     row_box.append(&close);
     row.set_child(Some(&row_box));
     {
+        // Dragging a tab by its row carries its id; dropping it
+        // on another row reorders them (see move_tab_to). The
+        // source sits on the row and its children: a press lands
+        // on the label, and events travel up from there.
+        row.add_controller(tab_drag_source(&id));
+        label.add_controller(tab_drag_source(&id));
+        mark_stack.add_controller(tab_drag_source(&id));
+        let drop = gtk4::DropTarget::new(
+            gtk4::glib::types::Type::STRING,
+            gtk4::gdk::DragAction::MOVE,
+        );
+        drop.set_preload(true);
+        let state_drop = state.clone();
+        let id_drop = id.clone();
+        let row_drop = row.clone();
+        drop.connect_drop(move |_, value, _, y| {
+            let Ok(dragged) = value.get::<String>() else {
+                return false;
+            };
+            if dragged == id_drop {
+                return false;
+            }
+            let before = y * 2.0 < f64::from(row_drop.allocation().height());
+            move_tab_to(&state_drop, &dragged, &id_drop, before);
+            true
+        });
+        row.add_controller(drop);
+    }
+    {
         let state = state.clone();
         let id_for_close = id.clone();
         close.connect_clicked(move |_| close_tab(&state, &id_for_close));
@@ -5773,6 +5802,50 @@ fn sync_sidebar_order(state: &Shared) {
             state.list.append(&row);
         }
     }
+}
+
+/// A drag source carrying a tab's id.
+fn tab_drag_source(id: &str) -> gtk4::DragSource {
+    let drag = gtk4::DragSource::new();
+    drag.set_actions(gtk4::gdk::DragAction::MOVE);
+    drag.set_content(Some(&gtk4::gdk::ContentProvider::for_value(
+        &gtk4::glib::Value::from(id),
+    )));
+    drag
+}
+
+/// Move a dragged tab onto another: only among peers (same
+/// space, same pin), as the Mac's move(_:within:to:) does.
+fn move_tab_to(state: &Shared, dragged_id: &str, target_id: &str, before: bool) {
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        let (Some(drag_pos), Some(target_pos)) = (
+            tabs.iter().position(|tab| tab.id == dragged_id),
+            tabs.iter().position(|tab| tab.id == target_id),
+        ) else {
+            return;
+        };
+        if tabs[drag_pos].space != tabs[target_pos].space
+            || tabs[drag_pos].pinned != tabs[target_pos].pinned
+            || drag_pos == target_pos
+        {
+            return;
+        }
+        let tab = tabs.remove(drag_pos);
+        let target_pos = tabs
+            .iter()
+            .position(|tab| tab.id == target_id)
+            .unwrap_or(tabs.len());
+        let insert_at = if before {
+            target_pos
+        } else {
+            target_pos + 1
+        };
+        let insert_at = insert_at.min(tabs.len());
+        tabs.insert(insert_at, tab);
+    }
+    sync_sidebar_order(state);
+    save_session(state);
 }
 
 /// Pin or unpin a tab, moving it to the head block or back to the
@@ -11316,8 +11389,19 @@ fn add_window_drag<W: IsA<gtk4::Widget> + Clone>(widget: &W, window: &Applicatio
     let for_gesture = widget.clone();
     gesture.connect_drag_begin(move |gesture, start_x, start_y| {
         if let Some(hit) = for_gesture.pick(start_x, start_y, gtk4::PickFlags::DEFAULT) {
-            if hit.downcast::<gtk4::Scrollbar>().is_ok() {
+            if hit.clone().downcast::<gtk4::Scrollbar>().is_ok() {
                 return;
+            }
+            // A press on a tab row is the tab's drag, not the
+            // window's move: deny, so the row's drag source
+            // takes the sequence instead.
+            let mut node: Option<gtk4::Widget> = Some(hit);
+            while let Some(widget) = node {
+                if widget.clone().downcast::<ListBoxRow>().is_ok() {
+                    let _ = gesture.set_state(gtk4::EventSequenceState::Denied);
+                    return;
+                }
+                node = widget.parent();
             }
         }
         let Some(event) = gesture.current_event() else { return };
