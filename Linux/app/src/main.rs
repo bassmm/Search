@@ -4806,9 +4806,17 @@ fn collect_import(
         match kind {
             Kind::Chromium => {
                 let key = if selection.passwords {
-                    std::fs::read_to_string(root.join("Local State"))
+                    // Linux builds write no Local State key; their
+                    // basic store unwraps under the stretched
+                    // passphrase directly.
+                    let local_state_key = std::fs::read_to_string(root.join("Local State"))
                         .ok()
-                        .and_then(|text| search_core::import::chromium_key(&text, passphrase))
+                        .and_then(|text| {
+                            search_core::import::chromium_key(&text, passphrase)
+                        });
+                    Some(local_state_key.unwrap_or_else(|| {
+                        search_core::import::linux_basic_key(passphrase)
+                    }))
                 } else {
                     None
                 };
@@ -4907,7 +4915,7 @@ async fn chromium_passphrase(selections: &[ImportSelection]) -> String {
             }
         }
     }
-    "peanutsalt".to_string()
+    "peanuts".to_string()
 }
 
 async fn keep_imported_passwords(

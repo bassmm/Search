@@ -374,6 +374,25 @@ pub fn stretch(passphrase: &str) -> [u8; 16] {
     out
 }
 
+/// Linux Chromium's basic password store: the same stretching
+/// with a single round, under the keyring passphrase, or
+/// Chromium's own fallback when the keyring has none. Linux
+/// builds write no Local State key beside it, so this is the
+/// key their password blobs unwrap with. Verified against a
+/// profile a current Chrome wrote.
+pub fn linux_basic_key(passphrase: &str) -> [u8; 16] {
+    use hmac::Hmac;
+    use sha1::Sha1;
+    let passphrase = if passphrase.is_empty() {
+        "peanuts"
+    } else {
+        passphrase
+    };
+    let mut out = [0u8; 16];
+    let _ = pbkdf2::pbkdf2::<Hmac<Sha1>>(passphrase.as_bytes(), b"saltysalt", 1, &mut out);
+    out
+}
+
 /// One Chromium password blob: "v10" AES-128-GCM under the Local
 /// State key on Linux today; older CBC under the stretched
 /// passphrase still unwraps.
@@ -1049,6 +1068,28 @@ mod tests {
         let text = "name,login_uri,login_username,login_password\nSite,https://site.example/,bob,hunter2\n";
         let logins = parse_passwords_csv(text);
         assert_eq!(logins[0].user, "bob");
+    }
+
+    #[test]
+    fn linux_basic_store_unwraps_its_cbc_blobs() {
+        // A blob a current Linux Chrome wrote for "wonderland42"
+        // under its basic store (the peanuts fallback, one round).
+        let blob: [u8; 19] = [
+            b'v', b'1', b'0', 0xc1, 0x60, 0x0c, 0xbf, 0x9a, 0xe4, 0xea, 0x1b, 0x68, 0x65, 0xcd,
+            0x34, 0xbe, 0x83, 0xbf, 0x7f,
+        ];
+        assert_eq!(
+            chromium_unwrap(&blob, &linux_basic_key("peanuts")).as_deref(),
+            Some("wonderland42")
+        );
+        assert_eq!(
+            chromium_unwrap(&blob, &linux_basic_key("")).as_deref(),
+            Some("wonderland42")
+        );
+        assert_ne!(
+            chromium_unwrap(&blob, &linux_basic_key("wrong")).as_deref(),
+            Some("wonderland42")
+        );
     }
 
     #[test]
