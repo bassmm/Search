@@ -693,7 +693,7 @@ pub fn stylesheet_with_look(
         if let Some(css) = gradient_css(gradient, strength, dark) {
             return format!(
                 "{base}\nwindow.search-app {{ background-image: {css}; }}\n\
-                 headerbar.search-helm, box.search-sidebar {{ background-color: transparent; }}\n"
+                 box.search-helm, box.search-sidebar {{ background-color: transparent; }}\n"
             );
         }
     }
@@ -799,6 +799,8 @@ pub fn gradient_starting(colour: i32) -> SpaceGradient {
 
 fn widget_rules() -> &'static str {
     "window.search-app { background-color: @search-frame; color: @search-ink; }\n\
+     box.search-drag { background: none; border: none; box-shadow: none; \
+       padding: 0; min-height: 0; }\n\
      box.search-settings-page { background-color: @search-ground; }\n\
      button.search-traffic { min-width: 12px; min-height: 12px; padding: 0; border-radius: 6px; \
        border: 1px solid rgba(0,0,0,0.14); box-shadow: none; font-size: 9px; color: transparent; }\n\
@@ -818,9 +820,6 @@ fn widget_rules() -> &'static str {
      label.search-newtab-label { color: @search-greys-muted; font-size: 13px; }\n\
      box.search-findbar-card { background-color: @search-ground; border: 1px solid @search-hairline; \
        border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 6px; }\n\
-     headerbar.search-helm { background-color: @search-frame; color: @search-ink; \
-       border-bottom: 1px solid @search-hairline; box-shadow: none; min-height: 40px; padding: 6px 10px; }\n\
-     headerbar.search-helm > box { border-spacing: 6px; }\n\
      button.search-door { background: transparent; border: none; box-shadow: none; \
        color: @search-ink; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; }\n\
      button.search-door:hover { background-color: @search-greys-hover; }\n\

@@ -7147,12 +7147,14 @@ fn build_ui(app: &Application) {
         .build();
     window.add_css_class("search-app");
 
-    // The titlebar strip holds the traffic lights and the helm doors
-    // over the sidebar's width, as on the Mac, and drags the window
-    // everywhere else. There is no header bar across the page, and
-    // the address field floats over the page when summoned.
-    let titlebar = GtkBox::new(Orientation::Horizontal, 0);
+    // The traffic lights and the helm doors sit in the column's
+    // first row, as on the Mac, where they keep their corner and
+    // the page card rises beside them to the card gap. Only a
+    // hairline titlebar remains, for dragging the window. There
+    // is no header bar across the page, and the address field
+    // floats over the page when summoned.
     let helm = GtkBox::new(Orientation::Horizontal, 6);
+    helm.add_css_class("search-helm");
     helm.set_size_request(
         search_core::design::metrics::SIDE as i32,
         search_core::design::metrics::STRIP as i32,
@@ -7181,11 +7183,10 @@ fn build_ui(app: &Application) {
     helm.append(&back);
     helm.append(&forward);
     helm.append(&reload);
-    titlebar.append(&helm);
     let drag = GtkBox::new(Orientation::Horizontal, 0);
-    drag.set_hexpand(true);
-    titlebar.append(&drag);
-    window.set_titlebar(Some(&titlebar));
+    drag.add_css_class("search-drag");
+    drag.set_size_request(-1, search_core::design::metrics::CARD_GAP as i32);
+    window.set_titlebar(Some(&drag));
     {
         let window = window.clone();
         close_light.connect_clicked(move |_| window.close());
@@ -7219,6 +7220,7 @@ fn build_ui(app: &Application) {
     scroller.set_min_content_width(search_core::design::metrics::SIDE_MIN as i32);
     scroller.set_vexpand(true);
     scroller.set_min_content_height(200);
+    sidebar.append(&helm);
     sidebar.append(&scroller);
     // The space buttons, shown while spaces are on: a letter
     // apiece above New Tab, the current one washed.
