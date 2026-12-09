@@ -381,6 +381,35 @@ fn set_space_gradient(
     save_session(state);
 }
 
+/// The gradient a custom edit starts from: the space's own
+/// usable one, or a first one made from its colour, as on
+/// the Mac.
+fn shown_space_gradient(state: &Shared, space_id: &str) -> Option<search_core::design::SpaceGradient> {
+    let spaces = state.spaces.lock().unwrap();
+    let space = spaces.iter().find(|space| space.id == space_id)?;
+    Some(
+        space
+            .gradient
+            .clone()
+            .filter(|gradient| gradient.usable())
+            .unwrap_or_else(|| search_core::design::gradient_starting(space.colour)),
+    )
+}
+
+/// Change a space's own gradient by `change`, making a first
+/// one from its colour when it has none, as on the Mac.
+fn edit_space_gradient(
+    state: &Shared,
+    space_id: &str,
+    change: impl FnOnce(&mut search_core::design::SpaceGradient),
+) {
+    let Some(mut gradient) = shown_space_gradient(state, space_id) else {
+        return;
+    };
+    change(&mut gradient);
+    set_space_gradient(state, space_id, Some(gradient));
+}
+
 /// Set a space's wash strength; the wash follows at once when
 /// it is the space on screen.
 fn set_space_strength(state: &Shared, space_id: &str, strength: &str) {
@@ -815,8 +844,7 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
     // The ready-made gradients, as on the Mac's Colour…
     // picker. Picking one keeps the direction and grain the
     // space's gradient had; Off gives the space its colour
-    // back. A custom gradient's colours are not edited here
-    // yet.
+    // back.
     let gradient_row = GtkBox::new(Orientation::Horizontal, 6);
     gradient_row.set_margin_top(8);
     let gradient_label = gtk4::Label::new(Some("Gradient"));
@@ -853,6 +881,291 @@ fn show_space_menu(state: &Shared, anchor: &Button, space_id: &str) {
         gradient_row.append(&button);
     }
     content.append(&gradient_row);
+
+    // A gradient of one's own, as on the Mac's Colour…
+    // picker: colour wells fed by a swatch grid, a direction,
+    // and its grain. Every pick lands at once.
+    {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        type Gradient = search_core::design::SpaceGradient;
+        let dot = |hex: &str, label: &str| {
+            let button = Button::new();
+            button.set_size_request(22, 22);
+            button.set_tooltip_text(Some(label));
+            let css = gtk4::CssProvider::new();
+            css.load_from_data(&format!(
+                "button {{ background-color: {hex}; background-image: none; border-radius: 11px; }} \
+                 button.sel {{ box-shadow: inset 0 0 0 2px rgba(128,128,128,0.95); }}"
+            ));
+            button
+                .style_context()
+                .add_provider(&css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            button
+        };
+        let well = Rc::new(Cell::new(0usize));
+        let refreshing = Rc::new(Cell::new(false));
+        let wells_row = GtkBox::new(Orientation::Horizontal, 6);
+        let swatch_buttons: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
+        let direction_buttons: Rc<RefCell<Vec<(f64, Button)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let grain_switch = gtk4::Switch::new();
+        let custom_box = GtkBox::new(Orientation::Vertical, 6);
+        custom_box.set_margin_top(6);
+        let custom_toggle = Button::with_label("Custom gradient");
+        custom_toggle.add_css_class("search-door");
+        custom_toggle.set_halign(gtk4::Align::Start);
+        custom_toggle.set_margin_top(8);
+
+        // Re-ring the wells, swatches and directions, and put
+        // the grain switch where the gradient has it. The step
+        // button is built inside it, so it reaches this through
+        // a cell filled in just after.
+        let after_edit_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+            Rc::new(RefCell::new(None));
+        let after_edit: Rc<dyn Fn()> = {
+            let state = (*state).clone();
+            let id = space_id.to_string();
+            let well = well.clone();
+            let refreshing = refreshing.clone();
+            let wells_row = wells_row.clone();
+            let swatch_buttons = swatch_buttons.clone();
+            let direction_buttons = direction_buttons.clone();
+            let grain_switch = grain_switch.clone();
+            let custom_toggle = custom_toggle.clone();
+            let after_edit_cell = after_edit_cell.clone();
+            Rc::new(move || {
+                refreshing.set(true);
+                let Some(gradient) = shown_space_gradient(&state, &id) else {
+                    refreshing.set(false);
+                    return;
+                };
+                if well.get() >= gradient.colours.len() {
+                    well.set(gradient.colours.len().saturating_sub(1));
+                }
+                // Wells, rebuilt.
+                while let Some(child) = wells_row.first_child() {
+                    wells_row.remove(&child);
+                }
+                for (index, hex) in gradient.colours.iter().enumerate() {
+                    let name =
+                        search_core::design::gradient_swatches()
+                            .iter()
+                            .find(|(_, swatch)| swatch == hex)
+                            .map(|(name, _)| *name)
+                            .unwrap_or("Colour");
+                    let button = dot(hex, name);
+                    if index == well.get() {
+                        button.add_css_class("sel");
+                    }
+                    let well_click = well.clone();
+                    let state_click = state.clone();
+                    let id_click = id.clone();
+                    let swatches_click = swatch_buttons.clone();
+                    let wells_click = wells_row.clone();
+                    button.connect_clicked(move |_| {
+                        well_click.set(index);
+                        // Re-ring without rebuilding: same walk
+                        // as the outer one, over stored buttons.
+                        let current = shown_space_gradient(&state_click, &id_click);
+                        let colours = current
+                            .as_ref()
+                            .map(|gradient| gradient.colours.clone())
+                            .unwrap_or_default();
+                        let mut child = wells_click.first_child();
+                        let mut at = 0;
+                        while let Some(widget) = child {
+                            let next = widget.next_sibling();
+                            if let Ok(button) = widget.downcast::<Button>() {
+                                if at == index {
+                                    button.add_css_class("sel");
+                                } else {
+                                    button.remove_css_class("sel");
+                                }
+                            }
+                            child = next;
+                            at += 1;
+                        }
+                        for (swatch_hex, swatch_button) in swatches_click.borrow().iter() {
+                            let on = colours.get(index) == Some(swatch_hex);
+                            if on {
+                                swatch_button.add_css_class("sel");
+                            } else {
+                                swatch_button.remove_css_class("sel");
+                            }
+                        }
+                    });
+                    wells_row.append(&button);
+                }
+                // Plus below the most colours, minus at it.
+                let at_most = gradient.colours.len() >= Gradient::MOST;
+                let step = Button::with_label(if at_most { "−" } else { "+" });
+                step.set_size_request(22, 22);
+                step.set_tooltip_text(Some(if at_most {
+                    "Remove the Last Colour"
+                } else {
+                    "Add a Colour"
+                }));
+                let state_step = state.clone();
+                let id_step = id.clone();
+                let well_step = well.clone();
+                let after_step = after_edit_cell.clone();
+                step.connect_clicked(move |_| {
+                    if at_most {
+                        edit_space_gradient(&state_step, &id_step, |gradient| {
+                            gradient.colours.pop();
+                        });
+                        if well_step.get() > 0 {
+                            well_step.set(well_step.get() - 1);
+                        }
+                    } else {
+                        edit_space_gradient(&state_step, &id_step, |gradient| {
+                            if let Some(last) = gradient.colours.last().cloned() {
+                                gradient.colours.push(last);
+                            }
+                        });
+                        if let Some(now) = shown_space_gradient(&state_step, &id_step) {
+                            well_step.set(now.colours.len().saturating_sub(1));
+                        }
+                    }
+                    if let Some(refresh_now) = after_step.borrow().clone() {
+                        refresh_now();
+                    }
+                });
+                wells_row.append(&step);
+                // Swatches ring on the well's colour.
+                let well_hex = gradient.colours.get(well.get()).cloned();
+                for (hex, button) in swatch_buttons.borrow().iter() {
+                    if well_hex.as_deref() == Some(hex.as_str()) {
+                        button.add_css_class("sel");
+                    } else {
+                        button.remove_css_class("sel");
+                    }
+                }
+                for (direction, button) in direction_buttons.borrow().iter() {
+                    if gradient.angle.round() as i64 == *direction as i64 {
+                        button.add_css_class("search-space-current");
+                    } else {
+                        button.remove_css_class("search-space-current");
+                    }
+                }
+                grain_switch.set_active(gradient.grain);
+                let custom = search_core::design::gradient_presets()
+                    .iter()
+                    .all(|(_, preset)| preset.colours != gradient.colours);
+                if custom {
+                    custom_toggle.add_css_class("search-space-current");
+                } else {
+                    custom_toggle.remove_css_class("search-space-current");
+                }
+                refreshing.set(false);
+            })
+        };
+        *after_edit_cell.borrow_mut() = Some(after_edit.clone());
+
+        // The swatch grid the wells feed from.
+        let grid = gtk4::Grid::new();
+        grid.set_column_spacing(6);
+        grid.set_row_spacing(6);
+        for (index, (name, hex)) in search_core::design::gradient_swatches().into_iter().enumerate()
+        {
+            let button = dot(&hex, name);
+            let state_pick = (*state).clone();
+            let id_pick = space_id.to_string();
+            let well_pick = well.clone();
+            let after_pick = after_edit.clone();
+            let hex_pick = hex.clone();
+            button.connect_clicked(move |_| {
+                let at = well_pick.get();
+                edit_space_gradient(&state_pick, &id_pick, |gradient| {
+                    if at < gradient.colours.len() {
+                        gradient.colours[at] = hex_pick.clone();
+                    }
+                });
+                after_pick();
+            });
+            grid.attach(&button, (index % 7) as i32, (index / 7) as i32, 1, 1);
+            swatch_buttons.borrow_mut().push((hex, button));
+        }
+        // The eight directions.
+        let direction_row = GtkBox::new(Orientation::Horizontal, 2);
+        for (angle, glyph, name) in [
+            (0.0, "↑", "Up"),
+            (45.0, "↗", "Up and right"),
+            (90.0, "→", "Right"),
+            (135.0, "↘", "Down and right"),
+            (180.0, "↓", "Down"),
+            (225.0, "↙", "Down and left"),
+            (270.0, "←", "Left"),
+            (315.0, "↖", "Up and left"),
+        ] {
+            let button = Button::with_label(glyph);
+            button.set_tooltip_text(Some(name));
+            let state_dir = (*state).clone();
+            let id_dir = space_id.to_string();
+            let after_dir = after_edit.clone();
+            button.connect_clicked(move |_| {
+                edit_space_gradient(&state_dir, &id_dir, |gradient| {
+                    gradient.angle = angle;
+                });
+                after_dir();
+            });
+            direction_buttons.borrow_mut().push((angle, button.clone()));
+            direction_row.append(&button);
+        }
+
+        let grain_row = GtkBox::new(Orientation::Horizontal, 6);
+        let grain_label = Label::new(Some("Grain"));
+        grain_row.append(&grain_label);
+        grain_row.append(&grain_switch);
+        {
+            let state_grain = (*state).clone();
+            let id_grain = space_id.to_string();
+            let refreshing_grain = refreshing.clone();
+            let after_grain = after_edit.clone();
+            grain_switch.connect_state_set(move |_, on| {
+                if refreshing_grain.get() {
+                    return Propagation::Proceed;
+                }
+                edit_space_gradient(&state_grain, &id_grain, |gradient| {
+                    gradient.grain = on;
+                });
+                after_grain();
+                Propagation::Proceed
+            });
+        }
+
+        custom_box.append(&wells_row);
+        custom_box.append(&grid);
+        custom_box.append(&direction_row);
+        custom_box.append(&grain_row);
+        {
+            let custom_box_toggle = custom_box.clone();
+            custom_toggle.connect_clicked(move |_| {
+                let shown = custom_box_toggle.is_visible();
+                custom_box_toggle.set_visible(!shown);
+            });
+        }
+        let own_gradient = {
+            let spaces = state.spaces.lock().unwrap();
+            spaces
+                .iter()
+                .find(|space| space.id == space_id)
+                .and_then(|space| space.gradient.clone())
+        };
+        let starts_custom = own_gradient
+            .as_ref()
+            .filter(|gradient| gradient.usable())
+            .is_some_and(|gradient| {
+                search_core::design::gradient_presets()
+                    .iter()
+                    .all(|(_, preset)| preset.colours != gradient.colours)
+            });
+        custom_box.set_visible(starts_custom);
+        content.append(&custom_toggle);
+        content.append(&custom_box);
+        after_edit();
+    }
 
     let new_button = Button::with_label("New Space");
     new_button.add_css_class("search-door");

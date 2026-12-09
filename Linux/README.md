@@ -149,8 +149,10 @@ window on its own Wayland socket.
    ready-made gradients (its menu's Gradient row), running
    across the whole window at its strength; picking a colour
    takes the gradient away again. A gradient's grain tile
-   is drawn; editing a custom gradient's colours and angle
-   is not. Each space can also keep downloads in a folder
+   is drawn, and a gradient of one's own can be shaped in
+   the same menu (Custom gradient): two or three colours
+   from the swatches, one of eight directions, and grain.
+   Each space can also keep downloads in a folder
    of its own.
 10. **Deferred on purpose:** Chrome extensions (WebKitGTK has no public
    extension host API), the custom DevTools panels, passkeys, iCloud
