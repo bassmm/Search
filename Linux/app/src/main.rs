@@ -175,6 +175,13 @@ struct State {
     list: ListBox,
     entry: Entry,
     find_bar: GtkBox,
+    // The Wi-Fi sign-in bar at the foot of the window, while a
+    // sign-in network wants one (see captive).
+    portal_bar: GtkBox,
+    // The tab whose certificate failure is waiting on a look:
+    // if the look finds a sign-in network, its page says so.
+    portal_tls_pending: Mutex<Option<(String, bool)>>,
+    portal: Mutex<search_core::captive::Portal>,
     pill: GtkBox,
     find_entry: Entry,
     find_label: Label,
@@ -1813,6 +1820,7 @@ fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
             webkit6::LoadEvent::Committed => {
                 let uri = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 page_committed(&state_w, &id_w, true, &uri);
+                state_w.portal.lock().unwrap().learn(&id_w, &uri);
             }
             webkit6::LoadEvent::Finished => {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
@@ -1874,7 +1882,8 @@ fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
     });
     let state_tls = state.clone();
     let id_tls = tab_id.to_string();
-    web.connect_load_failed_with_tls_errors(move |_, _, _, _| {
+    web.connect_load_failed_with_tls_errors(move |_, failed_uri, _, _| {
+        captive_tls_failed(&state_tls, &id_tls, true, failed_uri);
         let focused = {
             let tabs = state_tls.tabs.lock().unwrap();
             tabs.iter()
@@ -2521,6 +2530,316 @@ fn handle_load_failed(
         None => cancel_retry_timer(state, tab_id),
     }
     show_trouble(state, tab_id, split);
+    // A failure a sign-in network makes: look now (coalesced
+    // inside captive_run, and silent while the watcher is off).
+    if search_core::captive::looks_like_gateway(&domain, code, &message) {
+        captive_run(state, false);
+    }
+}
+
+/// The Settings switch, told the moment it moves.
+fn captive_toggled(state: &Shared, on: bool) {
+    captive_set_enabled(state, on);
+}
+
+/// Switched on in Settings, and running; off, and forgotten.
+/// The network's shape is asked of the monitor, as the Mac's
+/// path monitor answers first thing.
+fn captive_set_enabled(state: &Shared, on: bool) {
+    let action = {
+        let mut portal = state.portal.lock().unwrap();
+        if on {
+            portal.set_enabled(true);
+            let up = gtk4::gio::NetworkMonitor::default().is_network_available();
+            portal.path_changed(up)
+        } else {
+            portal.set_enabled(false);
+            search_core::captive::PathAction::Clear
+        }
+    };
+    sync_portal_bar(state);
+    if let search_core::captive::PathAction::ProbeAfter(ms) = action {
+        captive_probe_after(state, ms, true);
+    }
+}
+
+/// One look, this long from now.
+fn captive_probe_after(state: &Shared, wait_ms: u64, force: bool) {
+    let state_after = state.clone();
+    gtk4::glib::timeout_add_local_once(
+        std::time::Duration::from_millis(wait_ms),
+        move || captive_run(&state_after, force),
+    );
+}
+
+/// The bar shows exactly while a sign-in is offered.
+fn sync_portal_bar(state: &Shared) {
+    let show = state.portal.lock().unwrap().portal_url().is_some();
+    state.portal_bar.set_visible(show);
+}
+
+/// Look now: one look at a time (on its own thread, the network
+/// being slow), none within two seconds of the last unless
+/// forced, and nothing at all while off.
+fn captive_run(state: &Shared, force: bool) {
+    {
+        let mut portal = state.portal.lock().unwrap();
+        if !portal.should_run(force, now_ms()) {
+            return;
+        }
+        portal.begin_run();
+    }
+    let slot: Arc<Mutex<Option<search_core::captive::Outcome>>> =
+        Arc::new(Mutex::new(None));
+    let slot_thread = slot.clone();
+    std::thread::spawn(move || {
+        let outcome = captive_probe();
+        *slot_thread.lock().unwrap() = Some(outcome);
+    });
+    let state_done = state.clone();
+    gtk4::glib::timeout_add_local(
+        std::time::Duration::from_millis(100),
+        move || match slot.lock().unwrap().take() {
+            Some(outcome) => {
+                captive_apply(&state_done, outcome);
+                gtk4::glib::ControlFlow::Break
+            }
+            None => gtk4::glib::ControlFlow::Continue,
+        },
+    );
+}
+
+/// A look came back: the portal's state takes it, the bar
+/// follows, and a certificate failure that was waiting on this
+/// look is answered.
+fn captive_apply(state: &Shared, outcome: search_core::captive::Outcome) {
+    let behind = state.portal.lock().unwrap().apply(outcome, now_ms());
+    if std::env::var_os("SEARCH_LINUX_CAPTIVE_DEBUG").is_some() {
+        eprintln!("[captive] behind={behind}");
+    }
+    sync_portal_bar(state);
+    let pending = state.portal_tls_pending.lock().unwrap().take();
+    if behind {
+        if let Some((tab_id, split)) = pending {
+            captive_wifi_failure(state, &tab_id, split);
+        }
+    }
+}
+
+/// A page whose certificate is a sign-in network's: let go, and
+/// say so where the page would have been.
+fn captive_wifi_failure(state: &Shared, tab_id: &str, split: bool) {
+    {
+        let mut tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let at = tab
+            .failed_at
+            .clone()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| tab.url.clone());
+        tab.retry.stop();
+        tab.retry_gen += 1;
+        tab.trouble_showing = true;
+        tab.failure_split = split;
+        tab.failed_at = Some(at);
+        tab.failure = Some(search_core::captive::WIFI_FAILURE.to_string());
+    }
+    show_trouble(state, tab_id, split);
+}
+
+/// A certificate failed: if a sign-in network could be what put
+/// it there, asked first (and only with Wi-Fi sign-in on). A
+/// fresh-enough look answers at once; otherwise the page waits
+/// on the look's answer. Public names only — the sign-in's own
+/// name, and local and private ones, get the ordinary handling.
+fn captive_tls_failed(state: &Shared, tab_id: &str, split: bool, uri: &str) {
+    let Some(host) = search_core::prefs::host_of(uri) else {
+        return;
+    };
+    let cached = {
+        let portal = state.portal.lock().unwrap();
+        if !portal.is_on()
+            || !search_core::captive::may_be_intercepted(&host, &portal.portal_hosts())
+        {
+            return;
+        }
+        portal.confirm_cached(now_ms())
+    };
+    match cached {
+        Some(true) => captive_wifi_failure(state, tab_id, split),
+        _ => {
+            *state.portal_tls_pending.lock().unwrap() = Some((tab_id.to_string(), split));
+            captive_run(state, false);
+        }
+    }
+}
+
+/// One look: the two fixed addresses, on this thread, nothing
+/// read from either beyond the verdict and nothing kept.
+fn captive_probe() -> search_core::captive::Outcome {
+    let https = captive_secure_leg();
+    let plain = captive_plain_leg();
+    let outcome = search_core::captive::combine(&plain, &https);
+    if std::env::var_os("SEARCH_LINUX_CAPTIVE_DEBUG").is_some() {
+        eprintln!("[captive] plain={plain:?} https={https:?} outcome={outcome:?}");
+    }
+    outcome
+}
+
+/// The plain leg: Apple's page, same-host redirects followed,
+/// a cross-host one noted and not followed.
+fn captive_plain_leg() -> search_core::captive::Leg {
+    use search_core::captive::Leg;
+    use std::io::{Read, Write};
+    let mut path = "/hotspot-detect.html".to_string();
+    for _ in 0..5 {
+        let Some(mut stream) = captive_plain_connect() else {
+            return Leg::Silent;
+        };
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: captive.apple.com\r\n\
+             User-Agent: Search/captive-probe\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(request.as_bytes()).is_err() {
+            return Leg::Silent;
+        }
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    raw.extend_from_slice(&buf[..read]);
+                    if raw.len() > 65536 {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|word| word.parse::<u16>().ok());
+        let header = |name: &str| -> Option<String> {
+            text.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.trim().eq_ignore_ascii_case(name) {
+                    Some(value.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(status) = status {
+            if [301, 302, 303, 307, 308].contains(&status) {
+                if let Some(location) = header("location") {
+                    let absolute = captive_resolve(&location);
+                    match search_core::prefs::host_of(&absolute) {
+                        Some(host) if host.eq_ignore_ascii_case("captive.apple.com") => {
+                            path = captive_path(&absolute);
+                            continue;
+                        }
+                        _ => return Leg::Redirected(Some(absolute)),
+                    }
+                }
+            }
+        }
+        let body_start = text.find("\r\n\r\n").map(|at| at + 4).unwrap_or(text.len());
+        let body = &text[body_start..];
+        let take = body.len().min(2048);
+        return search_core::captive::classify_plain(status, &body.as_bytes()[..take]);
+    }
+    Leg::Silent
+}
+
+fn captive_plain_connect() -> Option<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut addrs = ("captive.apple.com", 80).to_socket_addrs().ok()?;
+    let addr = addrs.next()?;
+    let stream = std::net::TcpStream::connect_timeout(
+        &addr,
+        std::time::Duration::from_secs(6),
+    )
+    .ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(6)));
+    Some(stream)
+}
+
+fn captive_resolve(location: &str) -> String {
+    if location.contains("://") {
+        location.to_string()
+    } else if let Some(rest) = location.strip_prefix('/') {
+        format!("http://captive.apple.com/{rest}")
+    } else {
+        format!("http://captive.apple.com/{location}")
+    }
+}
+
+fn captive_path(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    match rest.find('/') {
+        Some(at) => rest[at..].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+/// The secure leg: only the certificate matters, and any answer
+/// through a trusted handshake is the real thing.
+fn captive_secure_leg() -> search_core::captive::Leg {
+    use search_core::captive::Leg;
+    use std::io::{Read, Write};
+    let addr: std::net::SocketAddr = match "8.8.8.8:443".parse() {
+        Ok(addr) => addr,
+        Err(_) => return Leg::Silent,
+    };
+    let stream = match std::net::TcpStream::connect_timeout(
+        &addr,
+        std::time::Duration::from_secs(6),
+    ) {
+        Ok(stream) => stream,
+        Err(_) => return Leg::Silent,
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(6)));
+    let connector = match native_tls::TlsConnector::new() {
+        Ok(connector) => connector,
+        Err(_) => return Leg::Silent,
+    };
+    match connector.connect("8.8.8.8", stream) {
+        Ok(mut tls) => {
+            let _ = tls.write_all(
+                b"GET / HTTP/1.0\r\nHost: 8.8.8.8\r\nUser-Agent: Search/captive-probe\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf);
+            Leg::Clear
+        }
+        Err(native_tls::HandshakeError::Failure(error)) => {
+            // A timeout mid-handshake is silence, as on the Mac;
+            // a refused handshake is a certificate that isn't
+            // the site's.
+            use std::error::Error as _;
+            let mut timed_out = false;
+            let mut source = error.source();
+            while let Some(err) = source {
+                if let Some(io) = err.downcast_ref::<std::io::Error>() {
+                    timed_out = io.kind() == std::io::ErrorKind::TimedOut;
+                    break;
+                }
+                source = err.source();
+            }
+            if timed_out {
+                Leg::Silent
+            } else {
+                Leg::Intercepted
+            }
+        }
+        Err(native_tls::HandshakeError::WouldBlock(_)) => Leg::Silent,
+    }
 }
 
 /// The requests every pane answers the same way: permissions,
@@ -2578,7 +2897,8 @@ fn wire_web_requests(state: &Shared, id: String, web: &WebView, split: bool) {
     {
         let state = state.clone();
         let id_tls = id.clone();
-        web.connect_load_failed_with_tls_errors(move |_, _, _, _| {
+        web.connect_load_failed_with_tls_errors(move |_, failed_uri, _, _| {
+            captive_tls_failed(&state, &id_tls, split, failed_uri);
             {
                 let mut tabs = state.tabs.lock().unwrap();
                 if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id_tls) {
@@ -3043,6 +3363,9 @@ fn add_tab_pinned(
                 // A real page in place of a failed one ends the
                 // failure (the Trouble page commits about:blank).
                 page_committed(&state, &id_load, false, &uri);
+                // A tab the sign-in bar sent: where it landed is
+                // the sign-in page to offer again.
+                state.portal.lock().unwrap().learn(&id_load, &uri);
             } else if event == webkit6::LoadEvent::Finished {
                 let page_url = web.uri().map(|uri| uri.to_string()).unwrap_or_default();
                 let page_title = web.title().unwrap_or_default().to_string();
@@ -3108,6 +3431,15 @@ fn add_tab_pinned(
                     update_lock_icon(&state);
                 }
                 record_history(&state, &id_load);
+                // A page arrived while the sign-in bar is up:
+                // one more look, shortly (CaptivePortal.checkSoon).
+                if state.portal.lock().unwrap().portal_url().is_some() {
+                    captive_probe_after(
+                        &state,
+                        search_core::captive::SOON_MS,
+                        false,
+                    );
+                }
                 save_session(&state);
                 // A tab waking from sleep lands back where it was.
                 let wake_scroll = {
@@ -3912,6 +4244,7 @@ fn settings_toggle_row(
     initial: bool,
     state: &Shared,
     apply: fn(&mut Prefs, bool),
+    after: fn(&Shared, bool),
 ) {
     let row = GtkBox::new(Orientation::Horizontal, 8);
     let label = Label::new(Some(text));
@@ -3929,6 +4262,7 @@ fn settings_toggle_row(
             apply(&mut prefs, on);
             prefs.save(&state.prefs_path);
         }
+        after(&state, on);
         Propagation::Proceed
     });
 }
@@ -4614,15 +4948,33 @@ fn open_settings(state: &Shared) {
     card.append(&note);
     {
         let prefs = state.prefs.lock().unwrap();
-        let (offer, fill, notifications) =
-            (prefs.passwords_offer, prefs.passwords_fill, prefs.site_notifications);
+        let (offer, fill, notifications, captive) = (
+            prefs.passwords_offer,
+            prefs.passwords_fill,
+            prefs.site_notifications,
+            prefs.captive_portals,
+        );
         drop(prefs);
-        settings_toggle_row(&card, "Offer to save passwords", offer, state, |prefs, on| {
-            prefs.passwords_offer = on;
-        });
-        settings_toggle_row(&card, "Fill saved passwords", fill, state, |prefs, on| {
-            prefs.passwords_fill = on;
-        });
+        settings_toggle_row(
+            &card,
+            "Offer to save passwords",
+            offer,
+            state,
+            |prefs, on| {
+                prefs.passwords_offer = on;
+            },
+            |_, _| {},
+        );
+        settings_toggle_row(
+            &card,
+            "Fill saved passwords",
+            fill,
+            state,
+            |prefs, on| {
+                prefs.passwords_fill = on;
+            },
+            |_, _| {},
+        );
         settings_toggle_row(
             &card,
             "Let sites show notifications",
@@ -4631,6 +4983,17 @@ fn open_settings(state: &Shared) {
             |prefs, on| {
                 prefs.site_notifications = on;
             },
+            |_, _| {},
+        );
+        settings_toggle_row(
+            &card,
+            "Wi-Fi sign-in",
+            captive,
+            state,
+            |prefs, on| {
+                prefs.captive_portals = on;
+            },
+            captive_toggled,
         );
     }
     let passwords_button = Button::with_label("Passwords…");
@@ -8149,6 +8512,30 @@ fn build_ui(app: &Application) {
     find_bar.set_visible(false);
     overlay.add_overlay(&find_bar);
 
+    // The Wi-Fi sign-in bar: a pill at the foot of the window,
+    // over nothing the page needs (CaptivePortalBar).
+    let portal_bar = GtkBox::new(Orientation::Horizontal, 12);
+    portal_bar.add_css_class("search-portal-bar");
+    portal_bar.set_halign(gtk4::Align::Center);
+    portal_bar.set_valign(gtk4::Align::End);
+    portal_bar.set_margin_bottom(18);
+    let portal_icon = gtk4::Image::from_icon_name("network-wireless-symbolic");
+    portal_icon.set_pixel_size(11);
+    portal_icon.set_valign(gtk4::Align::Center);
+    let portal_text = Label::new(Some("Wi-Fi sign-in required"));
+    portal_text.set_valign(gtk4::Align::Center);
+    let portal_open = Button::with_label("Open Login Page");
+    portal_open.add_css_class("search-portal-open");
+    let portal_dismiss = Button::from_icon_name("window-close-symbolic");
+    portal_dismiss.add_css_class("search-portal-dismiss");
+    portal_dismiss.set_tooltip_text(Some("Dismiss"));
+    portal_bar.append(&portal_icon);
+    portal_bar.append(&portal_text);
+    portal_bar.append(&portal_open);
+    portal_bar.append(&portal_dismiss);
+    portal_bar.set_visible(false);
+    overlay.add_overlay(&portal_bar);
+
     let right = GtkBox::new(Orientation::Vertical, 0);
     right.set_hexpand(true);
     let bookmarks_bar = GtkBox::new(Orientation::Horizontal, 2);
@@ -8186,6 +8573,9 @@ fn build_ui(app: &Application) {
         list: list.clone(),
         entry: entry.clone(),
         find_bar,
+        portal_bar,
+        portal_tls_pending: Mutex::new(None),
+        portal: Mutex::new(search_core::captive::Portal::default()),
         pill,
         find_entry: find_entry.clone(),
         find_label,
@@ -8423,6 +8813,20 @@ fn build_ui(app: &Application) {
         find_close.connect_clicked(move |_| hide_find(&state));
     }
     {
+        // Open Login Page / dismiss, as the bar acts on the Mac.
+        let state_open = state.clone();
+        portal_open.connect_clicked(move |_| {
+            let url = state_open.portal.lock().unwrap().open_target();
+            let opened = add_tab(&state_open, &url, "", false, true);
+            state_open.portal.lock().unwrap().note_opened(&opened);
+        });
+        let state_dismiss = state.clone();
+        portal_dismiss.connect_clicked(move |_| {
+            state_dismiss.portal.lock().unwrap().dismiss();
+            sync_portal_bar(&state_dismiss);
+        });
+    }
+    {
         let state = state.clone();
         let find_keys = EventControllerKey::new();
         find_keys.connect_key_pressed(move |_, key, _, _| {
@@ -8602,6 +9006,30 @@ fn build_ui(app: &Application) {
                 }
             }
         });
+    }
+
+    // The same monitor carries the captive watcher's path: a
+    // new network (or the same one back) settles, then looks;
+    // no network at all forgets the sign-in. Silent while off.
+    {
+        let state_path = state.clone();
+        let monitor = gtk4::gio::NetworkMonitor::default();
+        monitor.connect_network_changed(move |_, available| {
+            let action = state_path
+                .portal
+                .lock()
+                .unwrap()
+                .path_changed(available);
+            if let search_core::captive::PathAction::ProbeAfter(ms) = action {
+                captive_probe_after(&state_path, ms, true);
+            }
+            sync_portal_bar(&state_path);
+        });
+    }
+    // Wi-Fi sign-in noticed from the first path answer, when
+    // Settings has it on.
+    if state.prefs.lock().unwrap().captive_portals {
+        captive_set_enabled(&state, true);
     }
 
     // The sleeping sweep, once a minute: tabs left alone past

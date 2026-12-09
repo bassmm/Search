@@ -811,7 +811,13 @@ fn widget_rules() -> &'static str {
      box.search-page-card { background-color: @search-ground; border: 1px solid @search-hairline; \
        border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,0.10); }\n\
      box.search-address-pill { background-color: @search-ground; border: 1px solid @search-hairline; \
-       border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 4px 6px 4px 12px; }\n\
+       border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 4px 6px 4px 12px; }\
+     box.search-portal-bar { background-color: @search-ground; border: 1px solid @search-hairline; \
+       border-radius: 999px; box-shadow: 0 6px 20px rgba(0,0,0,0.12); padding: 9px 10px 9px 16px; }\
+     button.search-portal-open { background-color: @search-ink; color: @search-ground; \
+       border-radius: 999px; padding: 5px 11px; font-size: 12px; border: none; }\
+     button.search-portal-dismiss { background: transparent; color: @search-muted; \
+       border-radius: 999px; padding: 0px; min-width: 18px; min-height: 18px; border: none; }\n\
      entry.search-entry-plain { background: transparent; border: none; box-shadow: none; \
        outline: none; color: @search-ink; min-height: 28px; font-size: 13px; }\n\
      entry.search-entry-plain:focus-within { background: transparent; border: none; outline: none; }\n\

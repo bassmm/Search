@@ -6,6 +6,7 @@
 //! pass on both sides.
 
 pub mod address;
+pub mod captive;
 pub mod design;
 pub mod downloads;
 pub mod email_typo;

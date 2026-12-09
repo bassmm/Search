@@ -47,6 +47,12 @@ pub struct Prefs {
     /// (Settings › Privacy on the Mac).
     #[serde(default = "default_true")]
     pub site_notifications: bool,
+    /// Whether Wi-Fi that wants a sign-in first is noticed, and
+    /// its login page offered (Settings › Privacy on the Mac,
+    /// `network.captivePortal`). Off unless turned on: while off
+    /// there is no watcher and no request.
+    #[serde(default)]
+    pub captive_portals: bool,
     /// Whether a sign-in that took is offered a kept password
     /// (Settings › Passwords on the Mac).
     #[serde(default = "default_true")]
@@ -119,6 +125,7 @@ impl Default for Prefs {
             autoplay: Default::default(),
             zoom: Default::default(),
             site_notifications: true,
+            captive_portals: false,
             passwords_offer: true,
             passwords_fill: true,
             password_never: Vec::new(),
@@ -342,6 +349,7 @@ mod tests {
             autoplay: Default::default(),
             zoom: Default::default(),
             site_notifications: true,
+            captive_portals: true,
             passwords_offer: true,
             passwords_fill: true,
             password_never: Vec::new(),
