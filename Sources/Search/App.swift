@@ -33,6 +33,17 @@ struct SearchApp: App {
     /// What the menus act on: the window in front's browser.
     private var browser: Browser { front.browser ?? SceneSlot.shared.browser }
 
+    private var markdownTab: Tab? {
+        guard !browser.peekInFront, let tab = browser.active, tab.markdown != nil else { return nil }
+        return tab
+    }
+
+    private func sidebarShortcut(_ id: String) -> String? {
+        guard markdownTab != nil, let combo = shortcuts.key(for: id),
+              combo == KeyCombo("s") || combo == KeyCombo("s", shift: true) else { return id }
+        return nil
+    }
+
     /// A page open on another device, as History's menu lists it.
     @ViewBuilder
     private func elsewhere(_ page: DeviceTabs.Page) -> some View {
@@ -143,6 +154,13 @@ struct SearchApp: App {
                 StopAgentMenuItem()
             }
             CommandGroup(replacing: .printItem) {
+                if let tab = markdownTab {
+                    Button("Save") { tab.saveMarkdown() }
+                        .keyboardShortcut("s")
+                    Button("Save As…") { tab.saveMarkdown(as: true) }
+                        .keyboardShortcut("s", modifiers: [.command, .shift])
+                    Divider()
+                }
                 Button("Share…") { browser.share() }
                     .shortcut("file.share")
                     .disabled(!(browser.active?.isWeb ?? false))
@@ -203,15 +221,18 @@ struct SearchApp: App {
                 }
             }
             CommandGroup(replacing: .toolbar) {
+                if let document = markdownTab?.markdown {
+                    MarkdownEditMenu(document: document)
+                }
                 Toggle("Show Tabs in Sidebar", isOn: Binding(
                     get: { browser.prefs.sidebar },
                     set: { _ in browser.toggleSidebar() }
                 ))
-                .shortcut("view.sidebar")
+                .shortcut(sidebarShortcut("view.sidebar"))
                 // Folded away, not moved (see Fold.swift) — the column, or the
                 // strip across the top.
                 Button(browser.foldTitle) { browser.toggleFold() }
-                    .shortcut("view.fold")
+                    .shortcut(sidebarShortcut("view.fold"))
                 Picker("Tabs Wear", selection: Binding(
                     get: { browser.prefs.glyph },
                     set: { browser.prefs.glyph = $0 }
@@ -2185,6 +2206,13 @@ struct ContentView: View {
         guard !ShortcutStore.shared.recording else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.shortcutCharacters
+        if let tab = browser.active, tab.markdown != nil, !browser.peekInFront,
+           key == "s", flags == .command || flags == [.command, .shift] {
+            if !event.isARepeat { tab.saveMarkdown(as: flags.contains(.shift)) }
+            return true
+        }
+        if key == "z", let source = browser.active?.markdownEditor?.scroll.documentView,
+           source === event.window?.firstResponder { return false }
         // ⌃Tab, or the key Settings › Shortcuts gave the switcher instead,
         // and whether ⇧ sends it back.
         let recent = ShortcutStore.shared.recentSwitch(event)
