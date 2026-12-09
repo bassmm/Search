@@ -7348,28 +7348,32 @@ fn build_ui(app: &Application) {
                     return Propagation::Stop;
                 }
             }
+            // Plain-letter shortcuts match the lowercase
+            // keysyms: with no Shift held a letter key sends
+            // 't', not 'T' — the Shift arms above keep the
+            // uppercase constants they need.
             match key {
-                Key::L => {
+                Key::l => {
                     state.pill.set_visible(true);
                     entry.grab_focus();
                     entry.select_region(0, -1);
                     Propagation::Stop
                 }
-                Key::T => {
+                Key::t => {
                     add_tab(&state, "about:blank", "", false, true);
                     Propagation::Stop
                 }
-                Key::W => {
+                Key::w => {
                     if let Some(name) = current_tab_id(&state) {
                         close_tab(&state, &name);
                     }
                     Propagation::Stop
                 }
-                Key::D => {
+                Key::d => {
                     toggle_bookmark(&state);
                     Propagation::Stop
                 }
-                Key::F => {
+                Key::f => {
                     show_find(&state);
                     Propagation::Stop
                 }
@@ -7393,6 +7397,10 @@ fn build_ui(app: &Application) {
             }
         });
     }
+    // Capture phase, or the shortcuts only fire while the
+    // window itself has focus — with a tab, the page, or a
+    // field focused they would never arrive.
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     window.add_controller(keys);
 
     // The sleeping sweep, once a minute: tabs left alone past
