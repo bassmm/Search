@@ -114,6 +114,10 @@ pub struct Prefs {
     /// folder of its own overrides this for its downloads.
     #[serde(default)]
     pub downloads_dir: String,
+    /// Ask where a download goes (the Mac's "downloads.ask")
+    /// instead of saving it straight into the downloads folder.
+    #[serde(default)]
+    pub asks_where_to_save: bool,
     /// Site shortcuts: a word typed before a search sends the
     /// words to that site instead of the default engine
     /// (Settings › General on the Mac and here).
@@ -157,6 +161,7 @@ impl Default for Prefs {
             sleep_pace: default_pace(),
             spaces_on: false,
             downloads_dir: String::new(),
+            asks_where_to_save: false,
             keywords: Vec::new(),
         }
     }
@@ -387,6 +392,7 @@ mod tests {
             sleep_pace: "sooner".into(),
             spaces_on: true,
             downloads_dir: "/home/bassam/Downloads".into(),
+            asks_where_to_save: true,
             keywords: vec![crate::keyword::Keyword {
                 id: "kw-yt".into(),
                 keyword: "yt".into(),

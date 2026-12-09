@@ -181,6 +181,16 @@ struct TabState {
     session: Option<NetworkSession>,
 }
 
+/// One live download's controls (Fetching on the Mac, in
+/// miniature): the engine's stop flags, its session (to resume
+/// against), and WebKit's download object while it runs one.
+struct EngineCtl {
+    pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    session: NetworkSession,
+    download: Option<webkit6::Download>,
+}
+
 /// The custom filters' run-time state (CustomFilters on the
 /// Mac): what the lists came to, and the guards that keep one
 /// compile or refresh from answering over a newer one. The
@@ -251,6 +261,15 @@ struct State {
     custom_status: Mutex<Option<Label>>,
     filter_list_box: Mutex<Option<GtkBox>>,
     download_sessions: Mutex<Vec<NetworkSession>>,
+    // Live downloads by record id: the streaming engine's stop
+    // flags (and its session, for resuming), or WebKit's own
+    // download object for blob and data downloads.
+    engines: Mutex<std::collections::HashMap<u64, EngineCtl>>,
+    // A retry's destination, claimed by the next download its
+    // session starts (so no save dialog again).
+    retry_destination: Mutex<Option<(NetworkSession, String, u64)>>,
+    // Helper web views replaying a retry, kept until claimed.
+    download_helpers: Mutex<Vec<WebView>>,
     prefs: Mutex<Prefs>,
     prefs_path: PathBuf,
     settings_window: Mutex<Option<gtk4::Window>>,
@@ -2571,6 +2590,680 @@ fn format_epoch(secs: u64) -> String {
     )
 }
 
+/// Keep WebKit's download object (and its session) by its
+/// record, so it can be cancelled and retried.
+fn retain_webkit_download(
+    state: &Shared,
+    id: u64,
+    session: &NetworkSession,
+    download: &webkit6::Download,
+) {
+    state.engines.lock().unwrap().insert(
+        id,
+        EngineCtl {
+            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session: session.clone(),
+            download: Some(download.clone()),
+        },
+    );
+}
+
+/// Let go of a finished WebKit download object; the session
+/// stays by the record for a retry.
+fn drop_webkit_download(state: &Shared, id: u64) {
+    if let Some(ctl) = state.engines.lock().unwrap().get_mut(&id) {
+        ctl.download = None;
+    }
+}
+
+/// Refresh the downloads panel if it is up (progress ticks do
+/// not know its widgets; the rebuild is the refresh).
+fn refresh_downloads_panel_soft(state: &Shared) {
+    if let Some((popover, list, search)) =
+        stored_panel_widgets(state, PanelKind::Downloads)
+    {
+        if popover.is_visible() {
+            refresh_panel(state, PanelKind::Downloads, &list, &search);
+        }
+    }
+}
+
+/// What the streaming engine tells the main thread.
+enum EngineEvent {
+    Progress(u64, u64),
+    Paused(u64, u64),
+    Done,
+    Failed(String),
+}
+
+/// Start (or resume) the streaming engine for a record: its
+/// cookies are gathered from the session first, then its own
+/// thread fetches, with a Range when resuming.
+fn engine_start(
+    state: &Shared,
+    id: u64,
+    url: &str,
+    path: &str,
+    session: &NetworkSession,
+) {
+    let resume_from = {
+        let store = state.downloads.lock().unwrap();
+        match store.get(id) {
+            Some(record) if record.received > 0 => std::fs::metadata(path)
+                .map(|meta| meta.len())
+                .unwrap_or(0),
+            _ => 0,
+        }
+    };
+    let state_cookies = state.clone();
+    let url_owned = url.to_string();
+    let path_owned = path.to_string();
+    let session_owned = session.clone();
+    let spawn = move |cookies: Vec<(String, String, String, String)>| {
+        engine_spawn(
+            &state_cookies,
+            id,
+            &url_owned,
+            &path_owned,
+            &session_owned,
+            cookies,
+            resume_from,
+        );
+    };
+    match session.cookie_manager() {
+        Some(manager) => {
+            manager.cookies(url, None::<&gtk4::gio::Cancellable>, move |result| {
+                let cookies = result
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|cookie| {
+                        let mut cookie = cookie.clone();
+                        (
+                            cookie.name().map(|s| s.to_string()).unwrap_or_default(),
+                            cookie.value().map(|s| s.to_string()).unwrap_or_default(),
+                            cookie.domain().map(|s| s.to_string()).unwrap_or_default(),
+                            cookie.path().map(|s| s.to_string()).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                spawn(cookies);
+            });
+        }
+        None => spawn(Vec::new()),
+    }
+}
+
+fn engine_spawn(
+    state: &Shared,
+    id: u64,
+    url: &str,
+    path: &str,
+    session: &NetworkSession,
+    cookies: Vec<(String, String, String, String)>,
+    resume_from: u64,
+) {
+    use std::sync::atomic::AtomicBool;
+    let pause = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.engines.lock().unwrap().insert(
+        id,
+        EngineCtl {
+            pause: pause.clone(),
+            cancel: cancel.clone(),
+            session: session.clone(),
+            download: None,
+        },
+    );
+    let slot: Arc<Mutex<Option<EngineEvent>>> = Arc::new(Mutex::new(None));
+    let slot_thread = slot.clone();
+    let url_owned = url.to_string();
+    let path_owned = path.to_string();
+    std::thread::spawn(move || {
+        engine_stream(
+            &url_owned,
+            &path_owned,
+            &cookies,
+            resume_from,
+            &pause,
+            &cancel,
+            &slot_thread,
+        );
+    });
+    let state_done = state.clone();
+    gtk4::glib::timeout_add_local(
+        std::time::Duration::from_millis(200),
+        move || match slot.lock().unwrap().take() {
+            Some(event) => {
+                let finished = engine_apply(&state_done, id, event);
+                if finished {
+                    gtk4::glib::ControlFlow::Break
+                } else {
+                    gtk4::glib::ControlFlow::Continue
+                }
+            }
+            None => {
+                // The thread may have been left without an
+                // event (cancelled from the panel): stop
+                // polling when the controls are gone.
+                if state_done.engines.lock().unwrap().contains_key(&id) {
+                    gtk4::glib::ControlFlow::Continue
+                } else {
+                    gtk4::glib::ControlFlow::Break
+                }
+            }
+        },
+    );
+}
+
+/// One engine event, applied. Returns whether the download is
+/// over (the poller stops).
+fn engine_apply(state: &Shared, id: u64, event: EngineEvent) -> bool {
+    match event {
+        EngineEvent::Progress(received, total) => {
+            let mut store = state.downloads.lock().unwrap();
+            store.set_progress(id, received, total);
+            drop(store);
+            refresh_downloads_panel_soft(state);
+            false
+        }
+        EngineEvent::Paused(received, total) => {
+            let mut store = state.downloads.lock().unwrap();
+            store.set_progress(id, received, total);
+            store.set_state(id, search_core::downloads::DownloadState::Paused);
+            store.save(&state.downloads_path);
+            drop(store);
+            refresh_downloads_panel_soft(state);
+            true
+        }
+        EngineEvent::Done => {
+            {
+                let mut store = state.downloads.lock().unwrap();
+                if let Some(record) = store.get(id) {
+                    let total = record.total;
+                    let received = record.received;
+                    if total > 0 {
+                        store.set_progress(id, total, total);
+                    } else {
+                        store.set_progress(id, received, received);
+                    }
+                }
+                store.finish(id);
+                store.save(&state.downloads_path);
+            }
+            state.engines.lock().unwrap().remove(&id);
+            refresh_downloads_panel_soft(state);
+            true
+        }
+        EngineEvent::Failed(message) => {
+            {
+                let mut store = state.downloads.lock().unwrap();
+                store.fail(id, &message);
+                store.save(&state.downloads_path);
+            }
+            state.engines.lock().unwrap().remove(&id);
+            refresh_downloads_panel_soft(state);
+            true
+        }
+    }
+}
+
+/// The streaming engine itself (Fetching's fetch, in
+/// miniature): one request at a time, redirecting only to
+/// http and https, streaming to the file, pausing between
+/// reads and resuming by Range. Reports through the slot; the
+/// last event wins until the poller takes it.
+fn engine_stream(
+    url: &str,
+    path: &str,
+    cookies: &[(String, String, String, String)],
+    resume_from: u64,
+    pause: &std::sync::atomic::AtomicBool,
+    cancel: &std::sync::atomic::AtomicBool,
+    slot: &Mutex<Option<EngineEvent>>,
+) {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    use std::sync::atomic::Ordering;
+    let mut current_url = url.to_string();
+    let mut received = resume_from;
+    let mut total: u64 = 0;
+    'redirects: for _ in 0..10 {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((scheme, host, port, req_path)) = engine_url_parts(&current_url) else {
+            *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                "The server refused the download".to_string(),
+            ));
+            return;
+        };
+        let addr = match (host.as_str(), port).to_socket_addrs() {
+            Ok(mut addrs) => match addrs.next() {
+                Some(addr) => addr,
+                None => {
+                    *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                        "Connection lost".to_string(),
+                    ));
+                    return;
+                }
+            },
+            Err(_) => {
+                *slot.lock().unwrap() =
+                    Some(EngineEvent::Failed("Connection lost".to_string()));
+                return;
+            }
+        };
+        let stream = match std::net::TcpStream::connect_timeout(
+            &addr,
+            std::time::Duration::from_secs(15),
+        ) {
+            Ok(stream) => stream,
+            Err(error) => {
+                *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                    engine_error(&error),
+                ));
+                return;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+        // Cookies for this host and path (the snapshot was
+        // gathered for the original address; redirects re-match).
+        let cookie_header = cookies
+            .iter()
+            .filter(|(_, _, domain, cpath)| {
+                let domain = domain.strip_prefix('.').unwrap_or(domain);
+                (host == *domain || host.ends_with(&format!(".{domain}")))
+                    && req_path.starts_with(cpath.as_str())
+            })
+            .map(|(name, value, _, _)| format!("{name}={value}"))
+            .collect::<Vec<String>>()
+            .join("; ");
+        let mut request = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Search\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+        );
+        if !cookie_header.is_empty() {
+            request += &format!("Cookie: {cookie_header}\r\n");
+        }
+        if received > 0 {
+            request += &format!("Range: bytes={received}-\r\n");
+        }
+        request += "\r\n";
+        // Connect (TLS when https), then read the headers.
+        let mut reader: Box<dyn Read> = match scheme.as_str() {
+            "https" => {
+                let connector = match native_tls::TlsConnector::new() {
+                    Ok(connector) => connector,
+                    Err(_) => {
+                        *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                            "The server refused the download".to_string(),
+                        ));
+                        return;
+                    }
+                };
+                match connector.connect(&host, stream) {
+                    Ok(tls) => {
+                        let mut tls = tls;
+                        if tls.write_all(request.as_bytes()).is_err() {
+                            *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                                "Connection lost".to_string(),
+                            ));
+                            return;
+                        }
+                        Box::new(tls)
+                    }
+                    Err(_) => {
+                        *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                            "The server refused the download".to_string(),
+                        ));
+                        return;
+                    }
+                }
+            }
+            _ => {
+                let mut stream = stream;
+                if stream.write_all(request.as_bytes()).is_err() {
+                    *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                        "Connection lost".to_string(),
+                    ));
+                    return;
+                }
+                Box::new(stream)
+            }
+        };
+        // Headers, byte by byte until the blank line (lists of
+        // downloads are not headers-first problems; the body
+        // after them streams below).
+        let mut head: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        let mut header_done = false;
+        while head.len() < 65536 {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            match reader.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        header_done = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    *slot.lock().unwrap() =
+                        Some(EngineEvent::Failed(engine_error(&error)));
+                    return;
+                }
+            }
+        }
+        if !header_done {
+            *slot.lock().unwrap() =
+                Some(EngineEvent::Failed("Connection lost".to_string()));
+            return;
+        }
+        let head_text = String::from_utf8_lossy(&head).to_string();
+        let status: u16 = head_text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|word| word.parse().ok())
+            .unwrap_or(0);
+        let header = |name: &str| -> Option<String> {
+            head_text.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.trim().eq_ignore_ascii_case(name) {
+                    Some(value.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        if [301, 302, 303, 307, 308].contains(&status) {
+            let Some(location) = header("location") else {
+                *slot.lock().unwrap() = Some(EngineEvent::Failed(format!(
+                    "The server returned {status}"
+                )));
+                return;
+            };
+            current_url = resolve_redirect(&current_url, &location);
+            if !current_url.starts_with("http://") && !current_url.starts_with("https://") {
+                *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                    "The server refused the download".to_string(),
+                ));
+                return;
+            }
+            continue 'redirects;
+        }
+        let content_length: u64 = header("content-length")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let append = match status {
+            200 => {
+                received = 0;
+                total = content_length;
+                false
+            }
+            206 => {
+                total = header("content-range")
+                    .and_then(|value| {
+                        value
+                            .rsplit('/')
+                            .next()
+                            .and_then(|total| total.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or_else(|| received + content_length);
+                true
+            }
+            416 => {
+                if total > 0 && received >= total {
+                    *slot.lock().unwrap() = Some(EngineEvent::Done);
+                } else {
+                    *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                        "The server doesn't let this download resume.".to_string(),
+                    ));
+                }
+                return;
+            }
+            other => {
+                *slot.lock().unwrap() = Some(EngineEvent::Failed(format!(
+                    "The server returned {other}"
+                )));
+                return;
+            }
+        };
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(append)
+            .truncate(!append)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                *slot.lock().unwrap() =
+                    Some(EngineEvent::Failed(format!("{error}")));
+                return;
+            }
+        };
+        *slot.lock().unwrap() = Some(EngineEvent::Progress(received, total));
+        let expected_end = if total > 0 { Some(total) } else { None };
+        let mut buf = [0u8; 16384];
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            if pause.load(Ordering::SeqCst) {
+                let _ = file.flush();
+                *slot.lock().unwrap() =
+                    Some(EngineEvent::Paused(received, total));
+                return;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if file.write_all(&buf[..read]).is_err() {
+                        *slot.lock().unwrap() = Some(EngineEvent::Failed(
+                            "The file couldn't be written".to_string(),
+                        ));
+                        return;
+                    }
+                    received += read as u64;
+                    *slot.lock().unwrap() =
+                        Some(EngineEvent::Progress(received, total));
+                }
+                Err(error) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if pause.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    *slot.lock().unwrap() =
+                        Some(EngineEvent::Failed(engine_error(&error)));
+                    return;
+                }
+            }
+        }
+        if let Some(end) = expected_end {
+            if received < end {
+                *slot.lock().unwrap() =
+                    Some(EngineEvent::Failed("Connection lost".to_string()));
+                return;
+            }
+        }
+        *slot.lock().unwrap() = Some(EngineEvent::Done);
+        return;
+    }
+    *slot.lock().unwrap() = Some(EngineEvent::Failed(
+        "The server refused the download".to_string(),
+    ));
+}
+
+fn engine_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        "The download timed out.".to_string()
+    } else {
+        "Connection lost".to_string()
+    }
+}
+
+/// (scheme, host, port, path with query) for the engine.
+fn engine_url_parts(url: &str) -> Option<(String, String, u16, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let close = inner.find(']')?;
+        let host = &inner[..close];
+        let tail = &inner[close + 1..];
+        let port = if tail.is_empty() {
+            if scheme == "https" { 443 } else { 80 }
+        } else {
+            tail.strip_prefix(':')?.parse().ok()?
+        };
+        (host.to_string(), port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host.to_string(), port.parse().ok()?),
+            None => (
+                authority.to_string(),
+                if scheme == "https" { 443 } else { 80 },
+            ),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let mut path = rest[authority_end..].to_string();
+    if path.is_empty() {
+        path = "/".to_string();
+    } else if path.starts_with('?') {
+        path = format!("/{path}");
+    }
+    Some((scheme, host, port, path))
+}
+
+/// Pause a downloading engine record; it answers with a Paused
+/// event when its thread stops between reads.
+fn download_pause(state: &Shared, id: u64) {
+    if let Some(ctl) = state.engines.lock().unwrap().get(&id) {
+        ctl.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Resume a paused engine record by Range (Fetching.resume).
+fn download_resume(state: &Shared, id: u64) {
+    let (url, path, session) = {
+        let store = state.downloads.lock().unwrap();
+        let Some(record) = store.get(id) else {
+            return;
+        };
+        (
+            record.url.clone(),
+            record.path.clone(),
+            state
+                .engines
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|ctl| ctl.session.clone())
+                .or_else(|| any_download_session(state)),
+        )
+    };
+    let Some(session) = session else {
+        return;
+    };
+    {
+        let mut store = state.downloads.lock().unwrap();
+        store.set_state(id, search_core::downloads::DownloadState::InProgress);
+        store.save(&state.downloads_path);
+    }
+    engine_start(state, id, &url, &path, &session);
+}
+
+/// Retry a failed download from the beginning (Fetching.retry):
+/// the engine starts over; WebKit's downloads replay in a
+/// helper view against their chosen destination.
+fn download_retry(state: &Shared, id: u64) {
+    let record = {
+        let store = state.downloads.lock().unwrap();
+        store.get(id).cloned()
+    };
+    let Some(record) = record else {
+        return;
+    };
+    {
+        let mut store = state.downloads.lock().unwrap();
+        store.restart(id);
+        store.save(&state.downloads_path);
+    }
+    if record.resumable {
+        let _ = std::fs::remove_file(&record.path);
+        let session = state
+            .engines
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|ctl| ctl.session.clone())
+            .or_else(|| any_download_session(state));
+        if let Some(session) = session {
+            engine_start(state, id, &record.url, &record.path, &session);
+        }
+    } else if let Some(session) = state
+        .engines
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|ctl| ctl.session.clone())
+        .or_else(|| any_download_session(state))
+    {
+        *state.retry_destination.lock().unwrap() =
+            Some((session.clone(), record.path.clone(), id));
+        let helper = WebView::builder().network_session(&session).build();
+        state.download_helpers.lock().unwrap().push(helper.clone());
+        helper.load_uri(&record.url);
+    }
+    refresh_downloads_panel_soft(state);
+}
+
+/// Cancel a download and let go of its record and partial file
+/// (Fetching.cancel: the entry is cleared).
+fn download_cancel(state: &Shared, id: u64) {
+    let ctl = state.engines.lock().unwrap().remove(&id);
+    if let Some(ctl) = &ctl {
+        ctl.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(download) = &ctl.download {
+            download.cancel();
+        }
+    }
+    let path = {
+        let mut store = state.downloads.lock().unwrap();
+        let path = store.get(id).map(|record| record.path.clone());
+        store.remove(id);
+        store.save(&state.downloads_path);
+        path
+    };
+    if let Some(path) = path {
+        if !path.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    refresh_downloads_panel_soft(state);
+}
+
+fn any_download_session(state: &Shared) -> Option<NetworkSession> {
+    if let Some(session) = state.download_sessions.lock().unwrap().first() {
+        return Some(session.clone());
+    }
+    current_web(state).and_then(|web| web.network_session())
+}
+
 fn downloads_folder_for(state: &Shared, session: &NetworkSession) -> std::path::PathBuf {
     let space_folder = {
         let spaces = state.spaces.lock().unwrap();
@@ -2591,6 +3284,42 @@ fn downloads_folder_for(state: &Shared, session: &NetworkSession) -> std::path::
         .folder_for_download(&space_folder, &home)
 }
 
+/// A download's destination is chosen, by the folder or by the
+/// save dialog: record it, and either hand http(s) to the
+/// streaming engine (ours to pause) or let WebKit write it.
+fn download_chosen(
+    state: &Shared,
+    session: &NetworkSession,
+    download: &webkit6::Download,
+    record_slot: &Arc<Mutex<Option<u64>>>,
+    url: &str,
+    filename: &str,
+    path: &str,
+) {
+    let id = {
+        let mut store = state.downloads.lock().unwrap();
+        let id = store.add(url, filename, path);
+        store.save(&state.downloads_path);
+        id
+    };
+    *record_slot.lock().unwrap() = Some(id);
+    if url.starts_with("http://") || url.starts_with("https://") {
+        // The streaming engine takes the bytes WebKit was asked
+        // for, and this download is let go.
+        {
+            let mut store = state.downloads.lock().unwrap();
+            store.set_resumable(id, true);
+            store.save(&state.downloads_path);
+        }
+        download.cancel();
+        engine_start(state, id, url, path, session);
+    } else {
+        retain_webkit_download(state, id, session, download);
+        download.set_destination(path);
+    }
+    refresh_downloads_panel_soft(state);
+}
+
 fn wire_downloads(state: &Shared, session: &NetworkSession) {
     {
         let wired = state.download_sessions.lock().unwrap();
@@ -2605,14 +3334,99 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
         let window = state_dl.window.clone();
         let record_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
         let url_for_record = download
-            .response()
-            .and_then(|response| response.uri())
+            .request()
+            .and_then(|request| request.uri())
+            .or_else(|| {
+                download
+                    .response()
+                    .and_then(|response| response.uri())
+            })
             .map(|uri| uri.to_string())
             .unwrap_or_default();
+        // Progress for WebKit's own downloads (blob and data):
+        // the record is told as it comes in, the panel at most
+        // twice a second.
+        {
+            let state_prog = state_dl.clone();
+            let record_prog = record_id.clone();
+            let last_refresh: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+            let dl_prog = download.clone();
+            download.connect_estimated_progress_notify(move |_| {
+                let Some(id) = *record_prog.lock().unwrap() else {
+                    return;
+                };
+                let received = dl_prog.received_data_length();
+                let fraction = dl_prog.estimated_progress();
+                let total = if fraction > 0.0 {
+                    (received as f64 / fraction).round() as u64
+                } else {
+                    0
+                };
+                {
+                    let mut store = state_prog.downloads.lock().unwrap();
+                    if store
+                        .get(id)
+                        .map(|record| record.resumable)
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    store.set_progress(id, received, total);
+                }
+                let now = now_ms();
+                let mut last = last_refresh.lock().unwrap();
+                if now - *last >= 500 {
+                    *last = now;
+                    refresh_downloads_panel_soft(&state_prog);
+                }
+            });
+        }
         let record_for_dialog = record_id.clone();
         download.connect_decide_destination(move |download, suggested| {
+            // A retry claimed this download: its destination is
+            // already chosen, no dialog (Fetching.retry).
+            {
+                let claimed = {
+                    let mut flag = state_cb.retry_destination.lock().unwrap();
+                    match flag.take() {
+                        Some((flag_session, path, id))
+                            if flag_session == session_dl =>
+                        {
+                            Some((path, id))
+                        }
+                        other => {
+                            *flag = other;
+                            None
+                        }
+                    }
+                };
+                if let Some((path, id)) = claimed {
+                    *record_for_dialog.lock().unwrap() = Some(id);
+                    state_cb.download_helpers.lock().unwrap().clear();
+                    download.set_destination(&path);
+                    retain_webkit_download(&state_cb, id, &session_dl, download);
+                    return true;
+                }
+            }
             let folder = downloads_folder_for(&state_cb, &session_dl);
-            let _ = std::fs::create_dir_all(&folder);
+            let made = std::fs::create_dir_all(&folder);
+            let asks = state_cb.prefs.lock().unwrap().asks_where_to_save;
+            if made.is_ok() && !asks {
+                // Straight into the downloads folder, under a
+                // free name (the Mac's decideDestination default).
+                let name = search_core::downloads::file_name(suggested);
+                let path = search_core::downloads::free_path(&folder, &name);
+                download_chosen(
+                    &state_cb,
+                    &session_dl,
+                    download,
+                    &record_for_dialog,
+                    &url_for_record,
+                    &name,
+                    &path.to_string_lossy(),
+                );
+                return true;
+            }
             let dialog = gtk4::FileDialog::builder()
                 .title("Save download")
                 .initial_name(suggested)
@@ -2623,6 +3437,7 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
             let record_slot = record_for_dialog.clone();
             let suggested_owned = suggested.to_string();
             let url_owned = url_for_record.clone();
+            let session_owned = session_dl.clone();
             dialog.save(
                 Some(&window),
                 None::<&gtk4::gio::Cancellable>,
@@ -2632,14 +3447,15 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
                             .path()
                             .map(|path| path.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let id = {
-                            let mut store = state_save.downloads.lock().unwrap();
-                            let id = store.add(&url_owned, &suggested_owned, &path);
-                            store.save(&state_save.downloads_path);
-                            id
-                        };
-                        *record_slot.lock().unwrap() = Some(id);
-                        dl.set_destination(&file.uri());
+                        download_chosen(
+                            &state_save,
+                            &session_owned,
+                            &dl,
+                            &record_slot,
+                            &url_owned,
+                            &suggested_owned,
+                            &path,
+                        );
                     }
                     Err(_) => dl.cancel(),
                 },
@@ -2651,9 +3467,27 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
             let record_fin = record_id.clone();
             download.connect_finished(move |_| {
                 if let Some(id) = *record_fin.lock().unwrap() {
-                    let mut store = state_fin.downloads.lock().unwrap();
-                    store.finish(id);
-                    store.save(&state_fin.downloads_path);
+                    let engine = {
+                        let mut store = state_fin.downloads.lock().unwrap();
+                        let engine = store
+                            .get(id)
+                            .map(|record| record.resumable)
+                            .unwrap_or(false);
+                        if !engine {
+                            store.finish(id);
+                            if let Some(total) = store.get(id).map(|r| r.total) {
+                                if total > 0 {
+                                    store.set_progress(id, total, total);
+                                }
+                            }
+                            store.save(&state_fin.downloads_path);
+                        }
+                        engine
+                    };
+                    if !engine {
+                        drop_webkit_download(&state_fin, id);
+                        refresh_downloads_panel_soft(&state_fin);
+                    }
                 }
             });
         }
@@ -2662,9 +3496,22 @@ fn wire_downloads(state: &Shared, session: &NetworkSession) {
             let record_fail = record_id.clone();
             download.connect_failed(move |_, error| {
                 if let Some(id) = *record_fail.lock().unwrap() {
-                    let mut store = state_fail.downloads.lock().unwrap();
-                    store.fail(id, &error.to_string());
-                    store.save(&state_fail.downloads_path);
+                    let engine = {
+                        let mut store = state_fail.downloads.lock().unwrap();
+                        let engine = store
+                            .get(id)
+                            .map(|record| record.resumable)
+                            .unwrap_or(false);
+                        if !engine {
+                            store.fail(id, &error.to_string());
+                            store.save(&state_fail.downloads_path);
+                        }
+                        engine
+                    };
+                    if !engine {
+                        drop_webkit_download(&state_fail, id);
+                        refresh_downloads_panel_soft(&state_fail);
+                    }
                 }
             });
         }
@@ -5971,6 +6818,27 @@ fn open_settings(state: &Shared) {
             );
         });
     }
+    let ask_row = GtkBox::new(Orientation::Horizontal, 8);
+    ask_row.set_margin_top(4);
+    let ask_label = Label::new(Some("Ask where to save each download"));
+    ask_label.set_hexpand(true);
+    ask_label.set_xalign(0.0);
+    let ask_switch = gtk4::Switch::new();
+    ask_switch.set_active(state.prefs.lock().unwrap().asks_where_to_save);
+    ask_row.append(&ask_label);
+    ask_row.append(&ask_switch);
+    card.append(&ask_row);
+    {
+        let state = state.clone();
+        ask_switch.connect_state_set(move |_, on| {
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                prefs.asks_where_to_save = on;
+                prefs.save(&state.prefs_path);
+            }
+            Propagation::Proceed
+        });
+    }
     let import_button = Button::with_label("Import from another browser…");
     import_button.add_css_class("search-door");
     import_button.set_halign(gtk4::Align::Start);
@@ -6647,6 +7515,79 @@ fn refresh_bookmarks_panel(state: &Shared, list: &GtkBox, search: &Entry) {
     }
 }
 
+/// The text box inside a panel row's open button, where a
+/// row's own controls go (progress, Pause and the rest).
+fn panel_row_inner(open: &Button) -> Option<GtkBox> {
+    let outer = open.child()?.downcast::<GtkBox>().ok()?;
+    outer.last_child()?.downcast::<GtkBox>().ok()
+}
+
+/// One download row's actions under its caption (FetchRow on
+/// the Mac): Pause and Cancel while downloading, Resume, Retry
+/// and Remove when held or failed.
+fn download_row_controls(
+    state: &Shared,
+    record: &search_core::downloads::Record,
+) -> Option<GtkBox> {
+    let row = GtkBox::new(Orientation::Horizontal, 4);
+    row.set_margin_top(4);
+    let id = record.id;
+    let button = |label: &str| -> Button {
+        let button = Button::with_label(label);
+        button.add_css_class("search-door");
+        button
+    };
+    match record.state {
+        DownloadState::InProgress => {
+            if record.resumable {
+                let pause = button("Pause");
+                let state_pause = state.clone();
+                pause.connect_clicked(move |_| download_pause(&state_pause, id));
+                row.append(&pause);
+            }
+            let cancel = button("Cancel");
+            let state_cancel = state.clone();
+            cancel.connect_clicked(move |_| download_cancel(&state_cancel, id));
+            row.append(&cancel);
+        }
+        DownloadState::Paused => {
+            if record.resumable && std::path::Path::new(&record.path).exists() {
+                let resume = button("Resume");
+                let state_resume = state.clone();
+                resume.connect_clicked(move |_| download_resume(&state_resume, id));
+                row.append(&resume);
+            }
+            let remove = button("Remove");
+            let state_remove = state.clone();
+            remove.connect_clicked(move |_| download_remove_partial(&state_remove, id));
+            row.append(&remove);
+        }
+        DownloadState::Failed => {
+            if !record.url.is_empty() {
+                let retry = button("Retry");
+                let state_retry = state.clone();
+                retry.connect_clicked(move |_| download_retry(&state_retry, id));
+                row.append(&retry);
+            }
+            let remove = button("Remove");
+            let state_remove = state.clone();
+            remove.connect_clicked(move |_| download_remove_partial(&state_remove, id));
+            row.append(&remove);
+        }
+        DownloadState::Done | DownloadState::Cancelled => {}
+    }
+    if row.first_child().is_some() {
+        Some(row)
+    } else {
+        None
+    }
+}
+
+/// Remove a held or failed record and its partial file.
+fn download_remove_partial(state: &Shared, id: u64) {
+    download_cancel(state, id);
+}
+
 fn refresh_downloads_panel(state: &Shared, list: &GtkBox, search: &Entry) {
     clear_box(list);
     let needle = search.text().to_lowercase();
@@ -6660,29 +7601,63 @@ fn refresh_downloads_panel(state: &Shared, list: &GtkBox, search: &Entry) {
             continue;
         }
         shown += 1;
-        let state_text = match record.state {
-            DownloadState::InProgress => "Downloading".to_string(),
-            DownloadState::Done => "Done".to_string(),
+        let (caption, icon) = match record.state {
+            DownloadState::InProgress => (
+                format!("Downloading \u{00b7} {}", record.amount()),
+                Some("emblem-downloads-symbolic"),
+            ),
+            DownloadState::Paused => (
+                format!("Paused \u{00b7} {}", record.amount()),
+                Some("emblem-downloads-symbolic"),
+            ),
+            DownloadState::Done => {
+                let caption = if record.path.is_empty() {
+                    "Done".to_string()
+                } else {
+                    format!(
+                        "{} \u{00b7} Done",
+                        display_host_path(&record.path)
+                    )
+                };
+                (caption, None)
+            }
             DownloadState::Failed => {
-                if record.error.is_empty() {
+                let caption = if record.error.is_empty() {
                     "Failed".to_string()
                 } else {
                     format!("Failed: {}", record.error)
+                };
+                (caption, Some("dialog-error-symbolic"))
+            }
+            DownloadState::Cancelled => ("Cancelled".to_string(), None),
+        };
+        let (row, open, delete) =
+            panel_row_shell(&record.filename, &caption, icon, true);
+        if let Some(inner) = panel_row_inner(&open) {
+            if matches!(
+                record.state,
+                DownloadState::InProgress | DownloadState::Paused
+            ) {
+                if let Some(fraction) = record.fraction() {
+                    let bar = gtk4::ProgressBar::new();
+                    bar.set_fraction(fraction);
+                    bar.set_margin_top(4);
+                    inner.append(&bar);
                 }
             }
-            DownloadState::Cancelled => "Cancelled".to_string(),
-        };
-        let caption = if record.path.is_empty() {
-            state_text
-        } else {
-            format!("{} \u{00b7} {}", display_host_path(&record.path), state_text)
-        };
-        let (row, open, delete) = panel_row_shell(&record.filename, &caption, None, true);
+        }
+        // The actions sit under the row, outside the open
+        // button: a button inside a button never fires in GTK.
+        let controls = download_row_controls(state, record);
         {
             let state = state.clone();
             let path = record.path.clone();
             let url = record.url.clone();
+            let done = record.state == DownloadState::Done;
             open.connect_clicked(move |_| {
+                if !done {
+                    return;
+                }
                 if !path.is_empty() {
                     let file = gtk4::gio::File::for_path(&path);
                     let launcher = gtk4::FileLauncher::new(Some(&file));
@@ -6702,15 +7677,33 @@ fn refresh_downloads_panel(state: &Shared, list: &GtkBox, search: &Entry) {
             let list = list.clone();
             let search = search.clone();
             let id = record.id;
+            let live = matches!(
+                record.state,
+                DownloadState::InProgress | DownloadState::Paused
+            );
             delete.connect_clicked(move |_| {
-                let mut store = state.downloads.lock().unwrap();
-                store.remove(id);
-                store.save(&state.downloads_path);
-                drop(store);
+                if live {
+                    // Cancelling stops the engine and clears
+                    // the partial file with the record.
+                    download_cancel(&state, id);
+                } else {
+                    let mut store = state.downloads.lock().unwrap();
+                    store.remove(id);
+                    store.save(&state.downloads_path);
+                    drop(store);
+                }
                 refresh_downloads_panel(&state, &list, &search);
             });
         }
-        list.append(&row);
+        match controls {
+            Some(controls) => {
+                let wrap = GtkBox::new(Orientation::Vertical, 0);
+                wrap.append(&row);
+                wrap.append(&controls);
+                list.append(&wrap);
+            }
+            None => list.append(&row),
+        }
     }
     if shown == 0 {
         empty_panel_label(list, "Nothing downloaded yet.");
@@ -6824,10 +7817,16 @@ fn stored_panel_widgets(
         if let Ok(entry) = child.clone().downcast::<Entry>() {
             search_entry = Some(entry);
         } else if let Ok(scroller) = child.clone().downcast::<ScrolledWindow>() {
-            if let Some(inner) = scroller.child() {
-                if let Ok(list) = inner.downcast::<GtkBox>() {
+            // The scroller wraps its child in a viewport; the
+            // list box is a step or two down.
+            let mut node = scroller.child();
+            for _ in 0..3 {
+                let Some(inner) = node else { break };
+                if let Ok(list) = inner.clone().downcast::<GtkBox>() {
                     list_box = Some(list);
+                    break;
                 }
+                node = inner.first_child();
             }
         }
         iter = child.next_sibling();
@@ -9873,6 +10872,9 @@ fn build_ui(app: &Application) {
         custom_status: Mutex::new(None),
         filter_list_box: Mutex::new(None),
         download_sessions: Mutex::new(Vec::new()),
+        engines: Mutex::new(std::collections::HashMap::new()),
+        retry_destination: Mutex::new(None),
+        download_helpers: Mutex::new(Vec::new()),
         prefs: Mutex::new(initial_prefs),
         prefs_path: search_core::paths::prefs_file(),
         settings_window: Mutex::new(None),
@@ -10359,6 +11361,21 @@ fn build_ui(app: &Application) {
 
     refresh_completion(&state);
     refresh_bookmarks_bar(&state);
+    // Downloads still arriving when the app last quit are held
+    // where they were (Paused), resumable where they were ours.
+    {
+        let mut store = state.downloads.lock().unwrap();
+        let mut changed = false;
+        for record in &mut store.records {
+            if record.state == search_core::downloads::DownloadState::InProgress {
+                record.state = search_core::downloads::DownloadState::Paused;
+                changed = true;
+            }
+        }
+        if changed {
+            store.save(&state.downloads_path);
+        }
+    }
     compile_filter(&state);
     // Subscriptions that are due refresh in the background;
     // the cached rules above already cover the first loads.

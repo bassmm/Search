@@ -58,7 +58,10 @@ fn lookup_message(message: &str) -> bool {
 /// A load the user (or another navigation) cancelled: not a failure
 /// to show, and never one to retry.
 pub fn is_cancelled(domain: &str, code: i32) -> bool {
-    domain == "WebKitNetworkError" && code == 302
+    // A frame load interrupted by a newer navigation, or by the
+    // load becoming a download, is not a failure to show.
+    (domain == "WebKitNetworkError" && code == 302)
+        || (domain == "WebKitPolicyError" && code == 102)
 }
 
 /// What a failed page says, for the failures that are not lookup
@@ -386,6 +389,15 @@ mod tests {
         assert_eq!(delay_after(1), Some(3000));
         assert_eq!(delay_after(2), Some(8000));
         assert_eq!(delay_after(3), None);
+    }
+
+    #[test]
+    fn a_frame_load_interrupted_is_cancelled_not_failed() {
+        // Seen live: a download's navigation reports this.
+        assert!(is_cancelled("WebKitNetworkError", 302));
+        assert!(is_cancelled("WebKitPolicyError", 102));
+        assert!(!is_cancelled("WebKitNetworkError", 300));
+        assert!(!is_cancelled("WebKitPolicyError", 101));
     }
 
     #[test]
