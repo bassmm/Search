@@ -3831,6 +3831,7 @@ fn tab_display(title: &str, url: &str, private: bool, name: &str) -> String {
 /// driven through the same address field when focused.
 fn wire_split_web(state: &Shared, tab_id: &str, web: &WebView) {
     register_tab_handlers(state, tab_id.to_string(), web, true);
+    wire_split_drop(state, web);
     wire_web_menu(state, tab_id.to_string(), web);
     wire_web_requests(state, tab_id.to_string(), web, true);
     let state_w = state.clone();
@@ -4011,6 +4012,87 @@ fn toggle_split(state: &Shared, tab_id: &str) {
         attach_split(state, tab_id, &url, true, true);
     }
     save_session(state);
+}
+
+/// A tab let go on a page's side (Browser.pair on the Mac):
+/// the two share one tab row here, the carried page as the
+/// partner pane. On the right the page on screen keeps its
+/// row and the carried page joins it; on the left the carried
+/// tab stays primary and the page on screen joins it, so the
+/// pair reads the same either way. Pinned tabs stay out of it.
+/// A tab let go on this page joins the tab on screen on that
+/// side (pair_on_drop). The target sits on the web view, where
+/// drops land: one on the stack would never be reached.
+fn wire_split_drop(state: &Shared, web: &WebView) {
+    let drop = gtk4::DropTarget::new(
+        gtk4::glib::types::Type::STRING,
+        gtk4::gdk::DragAction::MOVE,
+    );
+    drop.set_preload(true);
+    let state_drop = state.clone();
+    let web_drop = web.clone();
+    drop.connect_drop(move |_, value, x, _| {
+        let Ok(dragged) = value.get::<String>() else {
+            return false;
+        };
+        let width = f64::from(web_drop.allocation().width());
+        let on_left = width > 0.0 && x < width / 2.0;
+        pair_on_drop(&state_drop, &dragged, on_left)
+    });
+    web.add_controller(drop);
+}
+
+fn pair_on_drop(state: &Shared, dragged_id: &str, on_left: bool) -> bool {
+    let Some(front_id) = current_tab_id(state) else {
+        return false;
+    };
+    if front_id == dragged_id {
+        return false;
+    }
+    let (dragged_url, dragged_private, dragged_split, dragged_pinned) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == dragged_id) else {
+            return false;
+        };
+        (
+            tab.url.clone(),
+            tab.private,
+            tab.split_web.is_some(),
+            tab.pinned,
+        )
+    };
+    let (front_url, front_private, front_split, front_pinned) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == front_id) else {
+            return false;
+        };
+        (
+            tab.url.clone(),
+            tab.private,
+            tab.split_web.is_some(),
+            tab.pinned,
+        )
+    };
+    if dragged_split
+        || front_split
+        || dragged_private != front_private
+        || dragged_pinned
+        || front_pinned
+        || dragged_url.is_empty()
+        || dragged_url == "about:blank"
+    {
+        return false;
+    }
+    if on_left {
+        attach_split(state, dragged_id, &front_url, true, false);
+        close_tab_recorded(state, &front_id, false);
+        select_tab(state, dragged_id);
+    } else {
+        attach_split(state, &front_id, &dragged_url, true, true);
+        close_tab_recorded(state, dragged_id, false);
+    }
+    save_session(state);
+    true
 }
 
 /// Hand the address field to the other pane.
@@ -5174,6 +5256,7 @@ fn add_tab_pinned(
         wire_downloads(state, &default_session);
     }
     register_tab_handlers(state, id.clone(), &web, false);
+    wire_split_drop(state, &web);
     let row = ListBoxRow::new();
     let row_box = GtkBox::new(Orientation::Horizontal, 6);
     let mark = Label::new(Some(&mark_text(if name.is_empty() { title } else { name }, url)));
@@ -6409,6 +6492,12 @@ fn cancel_rename(state: &Shared, tab_id: &str) {
 }
 
 fn close_tab(state: &Shared, id: &str) {
+    close_tab_recorded(state, id, true);
+}
+
+/// Close a tab, remembering it for reopening unless this close
+/// is a merge (a tab dropped onto a page to split with it).
+fn close_tab_recorded(state: &Shared, id: &str, record: bool) {
     // A pinned tab is not closed outright: closing puts it down
     // as a loose tab. Only Unpin (or closing again) removes it.
     let is_pinned = {
@@ -6425,7 +6514,7 @@ fn close_tab(state: &Shared, id: &str) {
         pos.map(|pos| tabs.remove(pos))
     };
     let Some(tab) = removed else { return };
-    if !tab.private && !tab.url.is_empty() && tab.url != "about:blank" {
+    if record && !tab.private && !tab.url.is_empty() && tab.url != "about:blank" {
         let mut recent = state.recent_closed.lock().unwrap();
         recent.insert(
             0,
@@ -11798,6 +11887,8 @@ fn build_ui(app: &Application) {
         archive_path: search_core::paths::archive_file(),
     });
     SHARED.with(|shared| *shared.borrow_mut() = Some(state.clone()));
+
+
 
     {
         let state = state.clone();
