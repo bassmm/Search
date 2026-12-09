@@ -142,8 +142,8 @@ window on its own Wayland socket.
    wiring are shared.
    And spaces (Settings › General, off unless asked for, as on
    the Mac): separate sets of tabs with sign-ins of their own,
-   switched by the letter buttons above New Tab or `Ctrl+1` to
-   `Ctrl+9`. The first space keeps the store from before spaces,
+   switched by the space buttons at the foot of the sidebar or
+   `Ctrl+1` to `Ctrl+9`. The first space keeps the store from before spaces,
    so turning them on signs nobody out. A space's colour (its
    menu's Colour row) and wash strength (Subtle, Rich, Vivid)
    wash the chrome. A space can instead wear one of the Mac's

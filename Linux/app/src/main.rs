@@ -20,7 +20,7 @@ use gtk4::glib::Propagation;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, Entry, EntryCompletion, EventControllerKey,
-    Label, ListBox, ListBoxRow, Orientation, ScrolledWindow, Stack,
+    GestureDrag, Label, ListBox, ListBoxRow, MenuButton, Orientation, Popover, ScrolledWindow, Stack,
 };
 use search_core::bookmarks::{Bookmark, Bookmarks};
 use search_core::curtain::Curtain;
@@ -682,7 +682,6 @@ fn refresh_space_buttons(state: &Shared) {
             button.add_css_class("search-space-current");
         }
         button.set_tooltip_text(Some(&name));
-        button.set_halign(gtk4::Align::Start);
         let state_click = state.clone();
         let id_click = id.clone();
         button.connect_clicked(move |button| {
@@ -4360,7 +4359,7 @@ fn refresh_downloads_panel(state: &Shared, list: &GtkBox, search: &Entry) {
 fn build_panel(
     state: &Shared,
     kind: PanelKind,
-    parent: &Button,
+    parent: &impl IsA<gtk4::Widget>,
 ) -> (gtk4::Popover, GtkBox, Entry) {
     let (title, footer) = match kind {
         PanelKind::Bookmarks => ("Bookmarks", None),
@@ -6423,7 +6422,7 @@ async fn fetch_cert_text(host: &str, port: u16) -> String {
     )
 }
 
-fn toggle_panel(state: &Shared, kind: PanelKind, parent: &Button) {
+fn toggle_panel(state: &Shared, kind: PanelKind, parent: &impl IsA<gtk4::Widget>) {
     let (popover, list, search) = match stored_panel_widgets(state, kind) {
         Some(found) => found,
         None => build_panel(state, kind, parent),
@@ -7136,6 +7135,34 @@ fn reopen_closed(state: &Shared) {
     }
 }
 
+/// Let a drag on `widget` move the window, as a drag on the
+/// titlebar area does on the Mac. GTK hands that move only to
+/// the titlebar widget itself, so the column borrows GDK's
+/// toplevel move for its empty air: the helm row, and the tab
+/// column below the last tab.
+fn add_window_drag<W: IsA<gtk4::Widget> + Clone>(widget: &W, window: &ApplicationWindow) {
+    let gesture = GestureDrag::new();
+    gesture.set_button(1);
+    let window = window.clone();
+    let for_gesture = widget.clone();
+    gesture.connect_drag_begin(move |gesture, start_x, start_y| {
+        if let Some(hit) = for_gesture.pick(start_x, start_y, gtk4::PickFlags::DEFAULT) {
+            if hit.downcast::<gtk4::Scrollbar>().is_ok() {
+                return;
+            }
+        }
+        let Some(event) = gesture.current_event() else { return };
+        let Some((x, y)) = event.position() else { return };
+        let Some(device) = event.device() else { return };
+        if let Some(surface) = window.surface() {
+            if let Ok(toplevel) = surface.downcast::<gtk4::gdk::Toplevel>() {
+                toplevel.begin_move(&device, 1, x, y, event.time());
+            }
+        }
+    });
+    widget.add_controller(gesture);
+}
+
 fn build_ui(app: &Application) {
     let initial_prefs = Prefs::load(&search_core::paths::prefs_file());
     let (css_provider, initial_dark) = make_design_provider(initial_prefs.look);
@@ -7160,17 +7187,17 @@ fn build_ui(app: &Application) {
         search_core::design::metrics::STRIP as i32,
     );
     helm.set_margin_start(search_core::design::metrics::TRAFFIC_LEAD as i32);
-    let close_light = Button::with_label("\u{d7}");
-    let min_light = Button::with_label("\u{2013}");
-    let max_light = Button::with_label("+");
-    for (light, class) in [
-        (&close_light, "search-light-close"),
-        (&min_light, "search-light-min"),
-        (&max_light, "search-light-max"),
+    let close_light = Button::from_icon_name("window-close-symbolic");
+    let min_light = Button::from_icon_name("window-minimize-symbolic");
+    let max_light = Button::from_icon_name("window-maximize-symbolic");
+    for (light, tip) in [
+        (&close_light, "Close"),
+        (&min_light, "Minimize"),
+        (&max_light, "Maximize"),
     ] {
-        light.add_css_class("search-traffic");
-        light.add_css_class(class);
+        light.add_css_class("search-door");
         light.set_valign(gtk4::Align::Center);
+        light.set_tooltip_text(Some(tip));
         helm.append(light);
     }
     let back = Button::from_icon_name("go-previous-symbolic");
@@ -7178,6 +7205,7 @@ fn build_ui(app: &Application) {
     let reload = Button::from_icon_name("view-refresh-symbolic");
     for door in [&back, &forward, &reload] {
         door.add_css_class("search-door");
+        door.add_css_class("search-helm-door");
         door.set_valign(gtk4::Align::Center);
     }
     helm.append(&back);
@@ -7187,6 +7215,7 @@ fn build_ui(app: &Application) {
     drag.add_css_class("search-drag");
     drag.set_size_request(-1, search_core::design::metrics::CARD_GAP as i32);
     window.set_titlebar(Some(&drag));
+    add_window_drag(&helm, &window);
     {
         let window = window.clone();
         close_light.connect_clicked(move |_| window.close());
@@ -7206,7 +7235,8 @@ fn build_ui(app: &Application) {
         });
     }
 
-    let body = GtkBox::new(Orientation::Horizontal, 0);
+    let body = gtk4::Paned::new(Orientation::Horizontal);
+    body.set_wide_handle(false);
     let sidebar = GtkBox::new(Orientation::Vertical, 0);
     sidebar.add_css_class("search-sidebar");
     sidebar.set_size_request(search_core::design::metrics::SIDE as i32, -1);
@@ -7216,54 +7246,86 @@ fn build_ui(app: &Application) {
     let scroller = ScrolledWindow::new();
     scroller.add_css_class("search-sidebar-scroll");
     scroller.add_css_class("search-tabs-scroll");
-    scroller.set_child(Some(&list));
+    let tabs_box = GtkBox::new(Orientation::Vertical, 0);
+    tabs_box.add_css_class("search-tabs-column");
+    tabs_box.append(&list);
+    scroller.set_child(Some(&tabs_box));
+    add_window_drag(&scroller, &window);
     scroller.set_min_content_width(search_core::design::metrics::SIDE_MIN as i32);
     scroller.set_vexpand(true);
     scroller.set_min_content_height(200);
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sidebar.append(&helm);
     sidebar.append(&scroller);
     // The space buttons, shown while spaces are on: a letter
     // apiece above New Tab, the current one washed.
-    let space_box = GtkBox::new(Orientation::Vertical, 2);
-    space_box.set_margin_start(8);
-    space_box.set_margin_bottom(4);
+    let space_box = GtkBox::new(Orientation::Horizontal, 6);
+    space_box.set_hexpand(true);
+    space_box.set_halign(gtk4::Align::Center);
     space_box.set_visible(false);
-    sidebar.append(&space_box);
     let sidebar_new = Button::new();
     sidebar_new.add_css_class("search-door");
     sidebar_new.set_tooltip_text(Some("New Tab"));
     {
         let row = GtkBox::new(Orientation::Horizontal, 6);
-        let plus = gtk4::Image::from_icon_name("tab-new-symbolic");
+        let plus = Label::new(Some("+"));
+        plus.add_css_class("search-newtab-plus");
+        plus.set_xalign(0.5);
         let new_label = Label::new(Some("New tab"));
         new_label.add_css_class("search-newtab-label");
         new_label.set_xalign(0.0);
         row.append(&plus);
         row.append(&new_label);
         sidebar_new.set_child(Some(&row));
+        row.set_margin_start(search_core::design::metrics::TAB_LEAD as i32);
     }
-    sidebar.append(&sidebar_new);
+    sidebar_new.set_margin_start(search_core::design::metrics::TAB_SPACING as i32);
+    sidebar_new.set_margin_end(search_core::design::metrics::TAB_SPACING as i32);
+    sidebar_new.set_margin_top(1);
+    sidebar_new.set_margin_bottom(search_core::design::metrics::TAB_GAP as i32);
+    tabs_box.append(&sidebar_new);
     let bottom_row = GtkBox::new(Orientation::Horizontal, 4);
     bottom_row.set_margin_start(8);
     bottom_row.set_margin_end(8);
     bottom_row.set_margin_top(4);
     bottom_row.set_margin_bottom(6);
-    let bookmarks_button = Button::from_icon_name("user-bookmarks-symbolic");
-    bookmarks_button.add_css_class("search-door");
-    bookmarks_button.set_tooltip_text(Some("Bookmarks"));
-    let history_button = Button::from_icon_name("document-open-recent-symbolic");
-    history_button.add_css_class("search-door");
-    history_button.set_tooltip_text(Some("History"));
-    let downloads_button = Button::from_icon_name("folder-download-symbolic");
-    downloads_button.add_css_class("search-door");
-    downloads_button.set_tooltip_text(Some("Downloads"));
-    let settings_button = Button::from_icon_name("preferences-system-symbolic");
-    settings_button.add_css_class("search-door");
-    settings_button.set_tooltip_text(Some("Settings"));
-    bottom_row.append(&bookmarks_button);
-    bottom_row.append(&history_button);
-    bottom_row.append(&downloads_button);
-    bottom_row.append(&settings_button);
+    // The sidebar's tools sit behind its menu button. The row's
+    // centre belongs to the spaces, each a profile of its own.
+    let menu_button = MenuButton::new();
+    menu_button.set_child(Some(&gtk4::Image::from_icon_name("view-more-symbolic")));
+    menu_button.add_css_class("search-door");
+    menu_button.set_tooltip_text(Some("More"));
+    let menu_popover = Popover::new();
+    menu_popover.set_position(gtk4::PositionType::Top);
+    let menu_box = GtkBox::new(Orientation::Vertical, 2);
+    menu_box.add_css_class("search-menu-box");
+    menu_popover.set_child(Some(&menu_box));
+    menu_button.set_popover(Some(&menu_popover));
+    let menu_item = |icon: &str, text: &str| {
+        let button = Button::new();
+        button.add_css_class("search-door");
+        button.add_css_class("search-menu-item");
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(&gtk4::Image::from_icon_name(icon));
+        let label = Label::new(Some(text));
+        label.set_xalign(0.0);
+        row.append(&label);
+        button.set_child(Some(&row));
+        button
+    };
+    let bookmarks_button = menu_item("user-bookmarks-symbolic", "Bookmarks");
+    let history_button = menu_item("document-open-recent-symbolic", "History");
+    let downloads_button = menu_item("folder-download-symbolic", "Downloads");
+    let settings_button = menu_item("preferences-system-symbolic", "Settings");
+    menu_box.append(&bookmarks_button);
+    menu_box.append(&history_button);
+    menu_box.append(&downloads_button);
+    menu_box.append(&settings_button);
+    bottom_row.append(&menu_button);
+    bottom_row.append(&space_box);
+    let bottom_spacer = GtkBox::new(Orientation::Horizontal, 0);
+    bottom_spacer.set_size_request(26, -1);
+    bottom_row.append(&bottom_spacer);
     sidebar.append(&bottom_row);
     let stack = Stack::new();
     stack.set_hexpand(true);
@@ -7338,6 +7400,7 @@ fn build_ui(app: &Application) {
     overlay.add_overlay(&find_bar);
 
     let right = GtkBox::new(Orientation::Vertical, 0);
+    right.set_hexpand(true);
     let bookmarks_bar = GtkBox::new(Orientation::Horizontal, 2);
     bookmarks_bar.add_css_class("search-bookmarksbar");
     bookmarks_bar.set_margin_start(10);
@@ -7347,8 +7410,12 @@ fn build_ui(app: &Application) {
     bookmarks_bar.set_visible(false);
     right.append(&bookmarks_bar);
     right.append(&overlay);
-    body.append(&sidebar);
-    body.append(&right);
+    body.set_start_child(Some(&sidebar));
+    body.set_end_child(Some(&right));
+    body.set_position(
+        search_core::design::metrics::SIDE as i32
+            + search_core::design::metrics::TRAFFIC_LEAD as i32,
+    );
     window.set_child(Some(&body));
 
     // Address completion from bookmarks and history. Column 0 is the
@@ -7506,30 +7573,41 @@ fn build_ui(app: &Application) {
     }
     {
         let state = state.clone();
+        let menu_popover = menu_popover.clone();
         settings_button.connect_clicked(move |_| {
             let existing = state.settings_window.lock().unwrap().take();
             match existing {
                 Some(window) => window.close(),
                 None => open_settings(&state),
             }
+            menu_popover.popdown();
         });
     }
     {
         let state = state.clone();
-        bookmarks_button.connect_clicked(move |button| {
-            toggle_panel(&state, PanelKind::Bookmarks, button)
+        let menu_button = menu_button.clone();
+        let menu_popover = menu_popover.clone();
+        bookmarks_button.connect_clicked(move |_| {
+            toggle_panel(&state, PanelKind::Bookmarks, &menu_button);
+            menu_popover.popdown();
         });
     }
     {
         let state = state.clone();
-        history_button.connect_clicked(move |button| {
-            toggle_panel(&state, PanelKind::History, button)
+        let menu_button = menu_button.clone();
+        let menu_popover = menu_popover.clone();
+        history_button.connect_clicked(move |_| {
+            toggle_panel(&state, PanelKind::History, &menu_button);
+            menu_popover.popdown();
         });
     }
     {
         let state = state.clone();
-        downloads_button.connect_clicked(move |button| {
-            toggle_panel(&state, PanelKind::Downloads, button)
+        let menu_button = menu_button.clone();
+        let menu_popover = menu_popover.clone();
+        downloads_button.connect_clicked(move |_| {
+            toggle_panel(&state, PanelKind::Downloads, &menu_button);
+            menu_popover.popdown();
         });
     }
     {
@@ -7934,9 +8012,9 @@ fn build_ui(app: &Application) {
         state.entry.grab_focus();
     }
     match std::env::var("SEARCH_LINUX_OPEN_PANEL").as_deref() {
-        Ok("history") => toggle_panel(&state, PanelKind::History, &history_button),
-        Ok("bookmarks") => toggle_panel(&state, PanelKind::Bookmarks, &bookmarks_button),
-        Ok("downloads") => toggle_panel(&state, PanelKind::Downloads, &downloads_button),
+        Ok("history") => toggle_panel(&state, PanelKind::History, &menu_button),
+        Ok("bookmarks") => toggle_panel(&state, PanelKind::Bookmarks, &menu_button),
+        Ok("downloads") => toggle_panel(&state, PanelKind::Downloads, &menu_button),
         _ => {}
     }
 }

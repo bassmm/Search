@@ -816,14 +816,23 @@ fn widget_rules() -> &'static str {
        outline: none; color: @search-ink; min-height: 28px; font-size: 13px; }\n\
      entry.search-entry-plain:focus-within { background: transparent; border: none; outline: none; }\n\
      label.search-tab-mark { background-color: @search-greys-tile; color: @search-greys-muted; \
-       border-radius: 4px; font-size: 10px; font-weight: 600; min-width: 15px; min-height: 15px; }\n\
+       border-radius: 4px; font-size: 10px; font-weight: 600; min-width: 16px; min-height: 16px; }\n\
      label.search-newtab-label { color: @search-greys-muted; font-size: 13px; }\n\
+     label.search-newtab-plus { color: @search-greys-muted; font-size: 15px; min-width: 16px; }\n\
+     menubutton.search-door > button { background: transparent; border: none; box-shadow: none; \
+       padding: 0; min-height: 26px; min-width: 26px; }\n\
+     menubutton.search-door > button:hover { background-color: @search-greys-hover; }\n\
+     menubutton.search-door > button:active { background-color: @search-greys-wash; }\n\
      box.search-findbar-card { background-color: @search-ground; border: 1px solid @search-hairline; \
        border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.16); padding: 6px; }\n\
      button.search-door { background: transparent; border: none; box-shadow: none; \
        color: @search-ink; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; }\n\
      button.search-door:hover { background-color: @search-greys-hover; }\n\
      button.search-door:active { background-color: @search-greys-wash; }\n\
+     button.search-helm-door { color: @search-faint; }\n\
+     button.search-helm-door:hover { color: @search-ink; }\n\
+     box.search-menu-box { padding: 4px; min-width: 168px; }\n\
+     button.search-menu-item { padding: 6px 10px; min-height: 28px; }\n\
      button.search-door image { color: @search-ink; }\n\
     button.search-space { background: transparent; border: none; box-shadow: none; \
       color: @search-greys-muted; min-width: 26px; min-height: 26px; padding: 0; \
@@ -838,8 +847,8 @@ fn widget_rules() -> &'static str {
      box.search-sidebar { background-color: @search-frame; border-right: 1px solid @search-hairline; }\n\
      scrolledwindow.search-sidebar-scroll { background-color: transparent; }\n\
      list.search-tabs { background-color: transparent; }\n\
-     list.search-tabs > row { color: @search-ink; border-radius: 8px; min-height: 30px; \
-       padding: 6px 7px 6px 11px; border: none; box-shadow: none; }\n\
+     list.search-tabs > row { color: @search-ink; border-radius: 8px; min-height: 20px; margin: 1px 6px; \
+       padding: 5px 7px 5px 11px; border: none; box-shadow: none; }\n\
      list.search-tabs > row:hover { background-color: @search-greys-hover; }\n\
      list.search-tabs > row:selected { background-color: @search-greys-wash; }\n\
      list.search-tabs > row label.search-tab-title { color: @search-greys-muted; font-size: 13px; }\n\
@@ -848,7 +857,7 @@ fn widget_rules() -> &'static str {
        box-shadow: none; color: @search-greys-muted; min-width: 15px; min-height: 15px; padding: 0; \
        -gtk-icon-size: 12px; }\n\
      list.search-tabs > row button.search-tab-close:hover { color: @search-ink; }\n\
-     list.search-tabs > row:not(:hover) button.search-tab-close { opacity: 0.35; }\n\
+     list.search-tabs > row:not(:hover) button.search-tab-close { opacity: 0; }\n\
      scrolledwindow.search-sidebar-scroll viewport { background-color: transparent; }\n\
      box.search-findbar { background-color: @search-ground; border-top: 1px solid @search-hairline; \
        padding: 4px 6px; }\n\
