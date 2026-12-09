@@ -118,13 +118,16 @@ private struct AgentStatusFace: View {
     private var card: some View {
         HStack(spacing: 8) {
             // The icon goes first when the column is too narrow for both:
-            // the name is what must be read whole.
+            // the name is what must be read whole. Narrower still, as the
+            // column goes down to Metrics.sideMin, the icon stands for it
+            // alone rather than a cut name; the name is in the card's help.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     mark.font(.system(size: 12))
                     words
                 }
                 words
+                mark.font(.system(size: 12))
             }
             Spacer(minLength: 0)
             stop
@@ -251,7 +254,7 @@ enum AgentWords {
 }
 
 /// "Claude Code wants to use Search", Allow or Don't Allow.
-private struct AgentQuestion: View {
+struct AgentQuestion: View {
     @ObservedObject var session: AgentSession
 
     var body: some View {
@@ -337,9 +340,16 @@ private struct AgentQuestion: View {
     }
 
     /// The name is the program's own word for itself; this is macOS's.
-    private var detail: String {
-        let from = session.program.isEmpty ? "" : "From \(session.program) on this Mac. "
-        return from + "It works in tabs of its own while you watch, until you press Stop. "
+    private var detail: String { AgentQuestion.detail(program: session.program, askedFor: session.askedFor) }
+
+    /// Where it will work, said either way: an agent that named no space or
+    /// profile works in the window in front, and the question says so
+    /// rather than saying nothing (#2147).
+    static func detail(program: String, askedFor: String?) -> String {
+        let from = program.isEmpty ? "" : "From \(program) on this Mac. "
+        let place = askedFor.map { "It asked to work in \($0). " }
+            ?? "It didn't say where to work, so it works in this window's space and profile. "
+        return from + place + "It works in tabs of its own while you watch, until you press Stop. "
             + "It never sees passwords, card numbers, private tabs or Settings."
     }
 }

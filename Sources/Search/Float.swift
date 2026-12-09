@@ -93,12 +93,143 @@ final class Float {
         NSPoint(x: right ? area.maxX - sliver : area.minX - frame.width + sliver, y: frame.minY)
     }
 
+    /// Where a dragged window lands: wherever the pointer takes it, but held
+    /// inside `area`, so pulled at a side it stops flush against it instead
+    /// of slipping off the screen. Too big to fit, its top left stays in view.
+    nonisolated static func kept(_ frame: NSRect, in area: NSRect) -> NSPoint {
+        NSPoint(
+            x: max(area.minX, min(frame.minX, area.maxX - frame.width)),
+            y: min(area.maxY - frame.height, max(frame.minY, area.minY))
+        )
+    }
+
+    /// Where on a screen a dragged window may go: all of it but the menu
+    /// bar, `margin` in from the edges. The Dock is no wall: the window can
+    /// go behind it, as other windows do.
+    nonisolated static func room(frame: NSRect, visible: NSRect, margin: CGFloat = 6) -> NSRect {
+        NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: visible.maxY - frame.minY)
+            .insetBy(dx: margin, dy: margin)
+    }
+
+    /// How far past where it is kept a window pulled `over` that far goes:
+    /// at once a little, then less and less, never past `reach`, the way a
+    /// scroll view gives at its end. Let go, it springs back.
+    nonisolated static func stretch(_ over: CGFloat, reach: CGFloat = 28) -> CGFloat {
+        guard over != 0 else { return 0 }
+        return copysign(reach * (1 - exp(-0.55 * abs(over) / reach)), over)
+    }
+
     /// Whether the window can go into that side of `area`, one of `screens`:
     /// not where another screen carries on, where it would only slide onto
     /// that one instead.
     nonisolated static func dockable(_ frame: NSRect, right: Bool, in area: NSRect, screens: [NSRect]) -> Bool {
         let beyond = NSRect(x: right ? area.maxX : area.minX - frame.width, y: frame.minY, width: frame.width, height: frame.height)
         return !screens.contains { !$0.contains(area) && $0.intersects(beyond) }
+    }
+
+    /// Where the mouse can pull the floating window to resize it: all four
+    /// corners and all four edges, instead of one corner alone (#1728).
+    enum ResizeHandle: Equatable, CaseIterable {
+        case topLeft, topRight, bottomLeft, bottomRight
+        case left, right, top, bottom
+    }
+
+    /// Whether a window dragged against the edge of `screen` is pushing
+    /// toward another display: one lies just past that edge, alongside the
+    /// window. `moved` is where the pointer would put it, `spot` where it
+    /// is kept on this screen. Then the drag goes over, rather than holding
+    /// it at the edge until the pointer crosses on its own.
+    nonisolated static func crossing(
+        _ moved: NSRect,
+        kept spot: NSPoint,
+        from screen: NSRect,
+        toward others: [NSRect]
+    ) -> Bool {
+        let dx = moved.minX - spot.x, dy = moved.minY - spot.y
+        var beyond: [NSRect] = []
+        if dx > 0 { beyond.append(NSRect(x: screen.maxX, y: moved.minY, width: 2, height: moved.height)) }
+        if dx < 0 { beyond.append(NSRect(x: screen.minX - 2, y: moved.minY, width: 2, height: moved.height)) }
+        if dy > 0 { beyond.append(NSRect(x: moved.minX, y: screen.maxY, width: moved.width, height: 2)) }
+        if dy < 0 { beyond.append(NSRect(x: moved.minX, y: screen.minY - 2, width: moved.width, height: 2)) }
+        return beyond.contains { strip in others.contains { $0 != screen && $0.intersects(strip) } }
+    }
+
+    /// Which resize handle sits under `point` in `bounds`, or nil for the
+    /// middle (which moves the window). The top corners stop clear of the
+    /// close and return buttons (14 pt in from the top and sides), while the
+    /// bottom corners take a wider square past the rounded corner.
+    nonisolated static func resizeHandle(at point: NSPoint, in bounds: NSRect) -> ResizeHandle? {
+        guard bounds.contains(point) else { return nil }
+        let edge: CGFloat = 10
+        let corner: CGFloat = 26
+        let topClear: CGFloat = 14
+        let left = point.x - bounds.minX
+        let right = bounds.maxX - point.x
+        let bottom = point.y - bounds.minY
+        let top = bounds.maxY - point.y
+
+        if left < corner && bottom < corner { return .bottomLeft }
+        if right < corner && bottom < corner { return .bottomRight }
+        if (left < corner && top < topClear) || (left < topClear && top < corner) { return .topLeft }
+        if (right < corner && top < topClear) || (right < topClear && top < corner) { return .topRight }
+        if left < edge { return .left }
+        if right < edge { return .right }
+        if bottom < edge { return .bottom }
+        if top < edge { return .top }
+        return nil
+    }
+
+    /// The new window frame for pulling `handle` by `delta` from `was`,
+    /// keeping the video's aspect ratio and anchoring the opposite corner or
+    /// edge so the side you aren't pulling stays put.
+    nonisolated static func resizedFrame(
+        from was: NSRect,
+        by delta: CGVector,
+        handle: ResizeHandle,
+        minWidth: CGFloat,
+        maxWidth: CGFloat
+    ) -> NSRect {
+        guard was.width > 0, was.height > 0 else { return was }
+        let ratio = was.height / was.width
+        // Continuous across every drag direction on a corner: dragging straight
+        // out along either axis tracks 1:1, and diagonal drags follow the
+        // stronger move without jumping when crossing an axis.
+        func combine(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            if a >= 0 && b >= 0 { return max(a, b) }
+            if a <= 0 && b <= 0 { return min(a, b) }
+            return a + b
+        }
+
+        let change: CGFloat
+        switch handle {
+        case .right: change = delta.dx
+        case .left: change = -delta.dx
+        case .top: change = delta.dy / ratio
+        case .bottom: change = -delta.dy / ratio
+        case .bottomRight: change = combine(delta.dx, -delta.dy / ratio)
+        case .bottomLeft: change = combine(-delta.dx, -delta.dy / ratio)
+        case .topRight: change = combine(delta.dx, delta.dy / ratio)
+        case .topLeft: change = combine(-delta.dx, delta.dy / ratio)
+        }
+
+        let wide = min(max(minWidth, was.width + change), max(minWidth, maxWidth))
+        let tall = wide * ratio
+
+        let x: CGFloat
+        switch handle {
+        case .right, .topRight, .bottomRight: x = was.minX
+        case .left, .topLeft, .bottomLeft: x = was.maxX - wide
+        case .top, .bottom: x = was.midX - wide / 2
+        }
+
+        let y: CGFloat
+        switch handle {
+        case .bottom, .bottomLeft, .bottomRight: y = was.maxY - tall
+        case .top, .topLeft, .topRight: y = was.minY
+        case .left, .right: y = was.midY - tall / 2
+        }
+
+        return NSRect(x: x, y: y, width: wide, height: tall)
     }
 
     /// Screens a test run's bench makes up, far off the real ones, for the
@@ -229,9 +360,10 @@ final class Float {
             uncover()
         }
 
-        ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                // Gone without drop(), the timer would otherwise tick forever.
+                guard let self else { return timer.invalidate() }
 
                 // A window that no longer holds the page has nothing to show
                 // and no reason to exist. Something else took the page back —
@@ -515,17 +647,49 @@ final class Float {
 
         private var grab = NSPoint.zero
         private var origin = NSRect.zero
-        private var stretching = false
+        private var resizing: ResizeHandle?
 
-        private func atCorner(_ point: NSPoint) -> Bool {
-            point.x > bounds.maxX - 22 && point.y < bounds.minY + 22
+        private static func cursor(for handle: ResizeHandle) -> NSCursor {
+            if #available(macOS 15, *) {
+                switch handle {
+                case .topLeft: return .frameResize(position: .topLeft, directions: .all)
+                case .topRight: return .frameResize(position: .topRight, directions: .all)
+                case .bottomLeft: return .frameResize(position: .bottomLeft, directions: .all)
+                case .bottomRight: return .frameResize(position: .bottomRight, directions: .all)
+                case .left: return .frameResize(position: .left, directions: .all)
+                case .right: return .frameResize(position: .right, directions: .all)
+                case .top: return .frameResize(position: .top, directions: .all)
+                case .bottom: return .frameResize(position: .bottom, directions: .all)
+                }
+            }
+            switch handle {
+            case .left, .right: return .resizeLeftRight
+            case .top, .bottom: return .resizeUpDown
+            case .topLeft, .topRight, .bottomLeft, .bottomRight: return .crosshair
+            }
         }
 
         override func resetCursorRects() {
-            addCursorRect(
-                NSRect(x: bounds.maxX - 22, y: bounds.minY, width: 22, height: 22),
-                cursor: .crosshair
-            )
+            // While docked only a sliver shows and clicking it undocks.
+            guard docked == nil else { return }
+            let w = bounds.width, h = bounds.height
+            let edge: CGFloat = 10
+            let corner: CGFloat = 26
+            let topClear: CGFloat = 14
+            guard w > corner * 2, h > corner * 2 else { return }
+
+            addCursorRect(NSRect(x: 0, y: 0, width: corner, height: corner), cursor: Self.cursor(for: .bottomLeft))
+            addCursorRect(NSRect(x: w - corner, y: 0, width: corner, height: corner), cursor: Self.cursor(for: .bottomRight))
+            // Top corners stay out of the close and return buttons' 30×30 squares.
+            addCursorRect(NSRect(x: 0, y: h - topClear, width: corner, height: topClear), cursor: Self.cursor(for: .topLeft))
+            addCursorRect(NSRect(x: 0, y: h - corner, width: topClear, height: corner - topClear), cursor: Self.cursor(for: .topLeft))
+            addCursorRect(NSRect(x: w - corner, y: h - topClear, width: corner, height: topClear), cursor: Self.cursor(for: .topRight))
+            addCursorRect(NSRect(x: w - topClear, y: h - corner, width: topClear, height: corner - topClear), cursor: Self.cursor(for: .topRight))
+
+            addCursorRect(NSRect(x: 0, y: corner, width: edge, height: h - corner * 2), cursor: Self.cursor(for: .left))
+            addCursorRect(NSRect(x: w - edge, y: corner, width: edge, height: h - corner * 2), cursor: Self.cursor(for: .right))
+            addCursorRect(NSRect(x: corner, y: 0, width: w - corner * 2, height: edge), cursor: Self.cursor(for: .bottom))
+            addCursorRect(NSRect(x: corner, y: h - edge, width: w - corner * 2, height: edge), cursor: Self.cursor(for: .top))
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -540,8 +704,20 @@ final class Float {
             stopGlide()
             grab = NSEvent.mouseLocation
             origin = window.frame
-            stretching = atCorner(convert(event.locationInWindow, from: nil))
+            resizing = Float.resizeHandle(at: convert(event.locationInWindow, from: nil), in: bounds)
+            keptAt = nil
+            if resizing == nil {
+                // Read once a drag, not on every step of it.
+                rooms = (Float.benchScreens.map { $0.map { ($0, $0) } }
+                    ?? NSScreen.screens.map { ($0.frame, $0.visibleFrame) })
+                    .map { (screen: $0.0, area: Float.room(frame: $0.0, visible: $0.1)) }
+            }
         }
+
+        /// The screens a drag can take the window to, read as it starts.
+        private var rooms: [(screen: NSRect, area: NSRect)] = []
+        /// Where the drag keeps the window, short of how far it is stretched.
+        private var keptAt: NSPoint?
 
         override func mouseDragged(with event: NSEvent) {
             guard let window, !ignoringDrag else { return }
@@ -549,11 +725,93 @@ final class Float {
             let dx = now.x - grab.x
             let dy = now.y - grab.y
 
-            guard stretching else {
-                window.setFrameOrigin(NSPoint(x: origin.minX + dx, y: origin.minY + dy))
+            guard let handle = resizing else {
+                let moved = origin.offsetBy(dx: dx, dy: dy)
+                // The screen the pointer is on holds it, so it follows the
+                // pointer from one display to the next.
+                let middle = NSPoint(x: window.frame.midX, y: window.frame.midY)
+                guard let room = rooms.first(where: { NSMouseInRect(now, $0.screen, false) })
+                        ?? rooms.first(where: { $0.screen.contains(middle) }) else {
+                    window.setFrameOrigin(moved.origin)
+                    return
+                }
+                let spot = Float.kept(moved, in: room.area)
+                if spot != moved.origin, rooms.count > 1,
+                   Float.crossing(moved, kept: spot, from: room.screen, toward: rooms.map(\.screen)) {
+                    return handOver(event, at: moved.origin)
+                }
+                keptAt = spot
+                window.setFrameOrigin(NSPoint(
+                    x: spot.x + Float.stretch(moved.minX - spot.x),
+                    y: spot.y + Float.stretch(moved.minY - spot.y)
+                ))
                 return
             }
-            resize(to: origin.width + dx, from: origin)
+            let maxWidth = (area?.width ?? NSScreen.main?.visibleFrame.width ?? 1600) * 0.85
+            let frame = Float.resizedFrame(
+                from: origin,
+                by: CGVector(dx: dx, dy: dy),
+                handle: handle,
+                minWidth: window.minSize.width,
+                maxWidth: maxWidth
+            )
+            // Not display: true — asking for an immediate redraw on every step
+            // is what makes a live resize stutter.
+            window.setFrame(frame, display: false)
+        }
+
+        /// Pushed at an edge with another display past it, the drag is the
+        /// system's from there on, as any window's dragged between displays
+        /// is: it follows the pointer over, the part on the display it isn't
+        /// on shows faintly, and it belongs to the one the pointer is on
+        /// when let go. Kept on its screen, it was held at the edge until
+        /// the pointer crossed on its own, and then jumped over.
+        private func handOver(_ event: NSEvent, at origin: NSPoint) {
+            guard let window else { return }
+            ignoringDrag = true
+            keptAt = nil
+            window.setFrameOrigin(origin)
+            window.performDrag(with: event)
+            landWhenLetGo()
+        }
+
+        /// The system's drag may still be going when it hands back.
+        private func landWhenLetGo() {
+            guard NSEvent.pressedMouseButtons & 1 == 0 else {
+                Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.landWhenLetGo() }
+                }
+                return
+            }
+            land()
+        }
+
+        /// Let go across two displays: wholly onto the one the pointer is on,
+        /// with the spring a drag let go past an edge has.
+        private func land() {
+            guard let window else { return }
+            let now = NSEvent.mouseLocation
+            let middle = NSPoint(x: window.frame.midX, y: window.frame.midY)
+            guard let room = rooms.first(where: { NSMouseInRect(now, $0.screen, false) })
+                    ?? rooms.first(where: { $0.screen.contains(middle) }) else { return }
+            let spot = Float.kept(window.frame, in: room.area)
+            if spot != window.frame.origin { glide(to: spot, bouncing: true) }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard resizing != nil else {
+                // Let go stretched past an edge: it springs back in, a
+                // little past where it stays, and settles.
+                if let spot = keptAt, let window, window.frame.origin != spot {
+                    glide(to: spot, bouncing: true)
+                }
+                keptAt = nil
+                return
+            }
+            resizing = nil
+            if let window, tuckedFrom == nil, docked == nil {
+                Float.remembered = window.frame
+            }
         }
 
         /// Two fingers on the trackpad move the window. There is nothing to
@@ -751,6 +1009,7 @@ final class Float {
             guard let window, let area else { return }
             dockedFrom = origin ?? window.frame.origin
             docked = side
+            window.invalidateCursorRects(for: self)
             glide(to: Float.docked(window.frame, right: side == .right, in: area, sliver: Controls.sliver))
         }
 
@@ -759,6 +1018,7 @@ final class Float {
             let back = dockedFrom ?? window.frame.origin
             docked = nil
             dockedFrom = nil
+            window.invalidateCursorRects(for: self)
             glide(to: back, bouncing: true)
         }
 
@@ -920,7 +1180,7 @@ final class Float {
             tuck.image = glyph("plus", 11)
             hideTransport(true)
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
+                context.duration = Motion.reduced ? 0 : 0.18
                 window.animator().setFrame(target, display: false)
             }
         }
@@ -933,7 +1193,7 @@ final class Float {
             tuck.image = glyph("minus", 11)
             hideTransport(false)
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.18
+                context.duration = Motion.reduced ? 0 : 0.18
                 window.animator().setFrame(home, display: false)
             }, completionHandler: {
                 window.minSize = min
@@ -978,11 +1238,13 @@ final class Float {
     }
 }
 
-/// Sites with a player worth following into the little window.
+/// Sites people go to to watch, where the site card offers Don't Float
+/// Videos Here even before anything plays (SiteCard's `grounded`).
 ///
-/// Anywhere else, a playing video is as likely to be a background as a film,
-/// and the difference isn't something a script can tell from the outside. So
-/// the list is of places people go to watch, and the shortcut covers the rest.
+/// It no longer decides what floats on its own: Isolate.real does, on any
+/// site, by the video itself (heard, big enough, longer than a loop, not a
+/// preview). Only these sites' videos floated before, and Video.js, Plyr or
+/// a broadcaster's own player stayed in their tab (idea 1248).
 enum Players {
     /// A host suffix, and for a few shops that also stream, the path that
     /// separates the film from the product page.
@@ -1361,7 +1623,10 @@ enum Isolate {
         sheet.id = 'office-float';
         (document.head || document.documentElement).appendChild(sheet);
       }
-      sheet.textContent = [
+      // The sheet, for the video laid out at `size` with its picture at
+      // `shown` in it: again each time the little window has been resized
+      // (see refit).
+      function dress(size, shown) { return [
         'html.office-floating, html.office-floating body {',
         'background:#000 !important; overflow:hidden !important; margin:0 !important}',
         'html.office-floating body > * { visibility:hidden !important }',
@@ -1446,7 +1711,8 @@ enum Isolate {
         'object-fit:contain !important; opacity:1 !important; transform:none !important;',
         'z-index:2147483647 !important; pointer-events:none !important}',
         'html:not(.office-floating) #office-float-art { display:none !important}'
-      ].join('');
+      ].join(''); }
+      sheet.textContent = dress(size, shown);
       document.documentElement.classList.add('office-floating');
 
       // The mark has to be defended.
@@ -1492,9 +1758,44 @@ enum Isolate {
       // Media events don't bubble: caught on the way down.
       document.addEventListener('playing', remark, true);
       window.__officeFloatWatch = setInterval(remark, 2000);
+
+      // Scaled, the video kept the size it had in its tab, and that is the
+      // size a player sees: hls.js, dash.js, Shaka and Bitmovin choose a
+      // stream's quality from the video's own size (clientWidth × the
+      // screen's scale) and measure it again on a resize or as a
+      // ResizeObserver says. F1 TV's dropped in a small window and stayed
+      // low with the window made nearly the screen's size (idea 1413). So
+      // once the window has kept still for a moment, the video is laid out
+      // at the size it is seen at, the scale back to 1, and the page told.
+      // Not on each step of a resize: every one would be a relayout, and
+      // the picture redrawn at the new size a moment after the rest.
+      var fitting = null;
+      var refit = function () {
+        clearTimeout(fitting);
+        fitting = setTimeout(function () {
+          fitting = null;
+          if (!document.documentElement.classList.contains('office-floating')) return;
+          if (!size[0] || !size[1] || !shown[0] || !shown[1] || !innerWidth || !innerHeight) return;
+          var by = Math.min(innerWidth / shown[0], innerHeight / shown[1]);
+          if (!(by > 0) || Math.abs(by - 1) * Math.max(size[0], size[1]) < 2) return;
+          size = [size[0] * by, size[1] * by];
+          shown = [shown[0] * by, shown[1] * by];
+          var now = document.getElementById('office-float');
+          if (now) now.textContent = dress(size, shown);
+          // Players that measure on the window's resize, measured before
+          // this: once more, at the new size.
+          dispatchEvent(new Event('resize'));
+        }, 400);
+      };
+      if (size[0] && size[1]) {
+        addEventListener('resize', refit);
+        refit();
+      }
       window.__officeFloatUnwatch = function () {
         changes.disconnect();
         clearTimeout(queued);
+        clearTimeout(fitting);
+        removeEventListener('resize', refit);
         document.removeEventListener('playing', remark, true);
         window.__officeFloatUnwatch = null;
       };

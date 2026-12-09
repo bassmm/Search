@@ -174,6 +174,78 @@ final class ApplePasswordsTests: XCTestCase {
         XCTAssertThrowsError(try AppleMessages.readVerify(reply(["HAMK": NSNull()]), client, proof: proof))
     }
 
+    /// Idea 1206: each Apple Passwords row under a sign-in box names its
+    /// entry, by its title or else its site, not just "Apple Passwords".
+    func testRowDetailNamesTheEntry() throws {
+        let read = try AppleMessages.readLoginNames(["STATUS": 0, "Entries": [
+            ["USR": "ada", "sites": ["mail.example.test"], "title": "Work mail"],
+            ["USR": "bob", "sites": ["https://shop.example.test/login", "example.test"]],
+            ["USR": "cy", "sites": [], "title": "  "],
+        ]])
+        XCTAssertEqual(read.map(\.detail), [
+            "Work mail · Apple Passwords",
+            "shop.example.test · Apple Passwords",
+            "Apple Passwords",
+        ])
+        XCTAssertEqual(AppleLogin(user: "dan", sites: ["", "example.test"]).detail, "example.test · Apple Passwords")
+    }
+
+    /// #2071: an entry the helper sends with no `sites` (they list only
+    /// where an account was used) is kept for its `highLevelDomain`, as far
+    /// as a sign-in box reaches already and no further.
+    func testEntryWithNoSitesFallsBackToItsDomain() throws {
+        let read = try AppleMessages.readLoginNames(["STATUS": 0, "Entries": [
+            ["USR": "ada", "sites": [], "highLevelDomain": "example.test"],
+            ["USR": "bob", "highLevelDomain": "example.test"],
+            ["USR": "cy", "sites": ["mail.example.test"], "highLevelDomain": "other.test"],
+            ["USR": "dan", "sites": [""], "highLevelDomain": "other.test"],
+            ["USR": "eve", "sites": []],
+        ]])
+        XCTAssertEqual(read.map(\.sites), [["example.test"], ["example.test"], ["mail.example.test"], ["other.test"], []])
+        let host = "accounts.example.test"
+        let registrable: (String) -> String = { $0.split(separator: ".").suffix(2).joined(separator: ".") }
+        // A box that is plainly a sign-in's: the site's accounts.
+        XCTAssertEqual(ApplePasswords.exactFirst(read, to: host, registrable: registrable).map(\.user), ["ada", "bob", "cy"])
+        // A box that only might be one: the host's own, so none of these.
+        XCTAssertEqual(ApplePasswords.exactFirst(read, to: host, wide: false, registrable: registrable).map(\.user), [])
+        XCTAssertEqual(ApplePasswords.exactFirst(read, to: "example.test", wide: false, registrable: registrable).map(\.user), ["ada", "bob"])
+        // Its password, picked, still has to belong to the page.
+        let found = try AppleMessages.readPassword(["STATUS": 0, "Entries": [
+            ["USR": "ada", "PWD": "made-up-secret", "sites": [], "highLevelDomain": "example.test"],
+        ]], user: "ada")
+        XCTAssertEqual(found?.sites, ["example.test"])
+        XCTAssertTrue(ApplePasswords.belongs(found?.sites ?? [], to: host, registrable: registrable))
+        XCTAssertFalse(ApplePasswords.belongs(found?.sites ?? [], to: "evil.test", registrable: registrable))
+    }
+
+    /// #2071, Security review: a domain from `highLevelDomain` reaches no
+    /// further than a listed site would. A public suffix (shared hosting, a
+    /// country's second level) matches its own name only, never a
+    /// stranger's subdomain under it; an address only itself; and without
+    /// the suffix list, the host alone.
+    func testDomainFallbackStopsAtPublicSuffixes() throws {
+        let suffixes: Set = ["test", "io", "github.io", "uk", "co.uk", "com", "blogspot.com"]
+        let registrable: (String) -> String = { Registrable.domain(of: $0, isSuffix: { suffixes.contains($0) }) }
+        func offered(_ domain: String, to host: String, list: Bool = true) throws -> Bool {
+            let read = try AppleMessages.readLoginNames(["STATUS": 0, "Entries": [["USR": "ada", "sites": [], "highLevelDomain": domain]]])
+            let plain: (String) -> String = { Registrable.domain(of: $0, isSuffix: nil) }
+            return !ApplePasswords.exactFirst(read, to: host, registrable: list ? registrable : plain).isEmpty
+        }
+        XCTAssertTrue(try offered("alice.github.io", to: "alice.github.io"))
+        XCTAssertFalse(try offered("alice.github.io", to: "mallory.github.io"))
+        XCTAssertFalse(try offered("github.io", to: "mallory.github.io"))
+        XCTAssertFalse(try offered("co.uk", to: "mallory.co.uk"))
+        XCTAssertFalse(try offered("blogspot.com", to: "mallory.blogspot.com"))
+        XCTAssertTrue(try offered("bbc.co.uk", to: "account.bbc.co.uk"))
+        XCTAssertFalse(try offered("bbc.co.uk", to: "bbc.co.uk.evil.test"))
+        XCTAssertFalse(try offered("example.test", to: "example.test.evil.test"))
+        XCTAssertFalse(try offered("example.test", to: "notexample.test"))
+        XCTAssertTrue(try offered("10.0.0.1", to: "10.0.0.1"))
+        XCTAssertFalse(try offered("0.0.1", to: "10.0.0.1"))
+        XCTAssertFalse(try offered("example.test", to: "accounts.example.test", list: false))
+        XCTAssertTrue(ApplePasswords.belongs(["example.test"], to: "www.example.test", registrable: registrable))
+    }
+
     func testReadingAnswers() throws {
         let names = try AppleMessages.readLoginNames(["STATUS": 0, "Entries": [
             ["USR": "ada@example.test", "sites": ["example.test"]],
@@ -183,6 +255,10 @@ final class ApplePasswordsTests: XCTestCase {
         let numbered = try AppleMessages.readLoginNames(["STATUS": 0, "Entry_1": ["USR": "b", "sites": []],
                                                          "Entry_0": ["USR": "a", "sites": []]])
         XCTAssertEqual(numbered.map(\.user), ["a", "b"])
+        // Counted as numbers: Entry_10 comes after Entry_9, not after Entry_1.
+        var eleven: [String: Any] = ["STATUS": 0]
+        for n in 0...10 { eleven["Entry_\(n)"] = ["USR": "u\(n)", "sites": []] }
+        XCTAssertEqual(try AppleMessages.readLoginNames(eleven).map(\.user), (0...10).map { "u\($0)" })
         XCTAssertEqual(try AppleMessages.readLoginNames(["STATUS": 3]), [])
         XCTAssertThrowsError(try AppleMessages.readLoginNames(["STATUS": 9])) {
             XCTAssertEqual($0 as? ApplePasswordsError, .status(9))
@@ -266,6 +342,31 @@ final class ApplePasswordsTests: XCTestCase {
         XCTAssertNil(ApplePasswords.offers(on: nil, privateTab: false))
     }
 
+    func testCodesGoToTheirHostAndTheHostsUnderIt() {
+        let suffixes: Set<String> = ["com", "edu", "co.uk", "uk", "github.io", "io", "test"]
+        func code(_ domain: String, _ host: String, wide: Bool = true) -> Bool {
+            ApplePasswords.codeBelongs(domain, to: host, wide: wide, isSuffix: { suffixes.contains($0) })
+        }
+        // Idea 1346: the entry is udg.edu's, the SSO is on adas.udg.edu.
+        XCTAssertTrue(code("udg.edu", "adas.udg.edu"))
+        XCTAssertFalse(code("udg.edu", "adas.udg.edu", wide: false), "a guess: this host's codes alone")
+        XCTAssertTrue(code("udg.edu", "udg.edu", wide: false))
+        XCTAssertTrue(code("www.example.com", "example.com", wide: false))
+        XCTAssertTrue(code("https://example.com/login", "sso.example.com"))
+        // Never a sibling, nor above the page, nor across a public suffix.
+        XCTAssertFalse(code("company.okta.com", "evil.okta.com"))
+        XCTAssertFalse(code("accounts.example.com", "example.com"))
+        XCTAssertFalse(code("alice.github.io", "mallory.github.io"))
+        XCTAssertFalse(code("github.io", "mallory.github.io"))
+        XCTAssertFalse(code("co.uk", "bbc.co.uk"))
+        XCTAssertFalse(code("example.com", "evil-example.com"))
+        XCTAssertFalse(code("example.com", "example.com.evil.test"))
+        XCTAssertFalse(code("0.1", "10.0.0.1"))
+        XCTAssertFalse(code("", "example.com"))
+        // No suffix list to check against: the host alone.
+        XCTAssertFalse(ApplePasswords.codeBelongs("udg.edu", to: "adas.udg.edu", isSuffix: nil))
+    }
+
     func testAccountsMatchTheSiteAsSearchsOwnDo() {
         let registrable: (String) -> String = { host in
             let parts = host.split(separator: ".")
@@ -296,6 +397,19 @@ final class ApplePasswordsTests: XCTestCase {
         XCTAssertEqual(ordered("admin-qa.example.com"), [qa, root, prod])
         XCTAssertEqual(ordered("accounts.example.com"), [qa, root, prod], "none of its own: the site's, as they came")
         XCTAssertEqual(ordered("admin.example.com", wide: false), [prod])
+    }
+
+    func testEveryAccountForTheSiteIsOffered() {
+        // #1525: the list under the box stopped at five, so a sixth account
+        // kept in the Passwords app could never be picked.
+        let registrable: (String) -> String = { $0.split(separator: ".").suffix(2).joined(separator: ".") }
+        let many = (1...8).map { AppleLogin(user: "user\($0)@example.com", sites: ["example.com"]) }
+        let elsewhere = AppleLogin(user: "other@example.net", sites: ["example.net"])
+        let mine = [Kept(host: "example.com", user: "USER3@example.com")]
+        let offered = ApplePasswords.offered(many + [elsewhere], to: "accounts.example.com", besides: mine,
+                                             registrable: registrable)
+        XCTAssertEqual(offered, many.filter { $0.user != "user3@example.com" },
+                       "all of the site's, less the one Search's own list already has")
     }
 
     func testFillIsRecognisedWithoutKeepingThePassword() {
@@ -634,6 +748,840 @@ final class ApplePasswordsTests: XCTestCase {
         let events = fake.tabEvents.count
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(fake.tabEvents.count, events)
+    }
+
+    // MARK: - a pairing that outlives a quit (#1515)
+
+    private final class Pairings: PairingStore {
+        var kept: KeptPairing?
+        /// False: as a copy built without Search's profile, nowhere to keep it.
+        var keychain = true
+        func load() -> KeptPairing? { kept }
+        func save(_ pairing: KeptPairing) -> Bool {
+            guard keychain else { return false }
+            kept = pairing
+            return true
+        }
+        func clear() { kept = nil }
+    }
+
+    /// A keeper on a socket of its own, in this process, holding `fake`.
+    @available(macOS 15.4, *)
+    @MainActor
+    private final class Keeping {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("k-\(UUID().uuidString.prefix(8))")
+        var socket: URL { folder.appendingPathComponent("k.sock") }
+        private(set) var ended = false
+        var keeper: AppleKeeper!
+
+        /// `installed`: whether Search is still on the Mac.
+        init(_ fake: FakeHelper, waits: TimeInterval = 3600, nudgeEvery: TimeInterval = 3600,
+             installed: @escaping () -> Bool = { true }) {
+            keeper = AppleKeeper(helper: fake, admits: { _ in true }, folder: folder, socket: socket,
+                                 waitsForSearch: waits, nudgeEvery: nudgeEvery, installed: installed,
+                                 onEnd: { [weak self] in self?.ended = true })
+        }
+
+        func link() -> KeeperLink { KeeperLink(socket: socket, admits: { _ in true }, launch: nil) }
+
+        /// `signed`: false as for a keeper whose program an update deleted.
+        func found(signed: Bool = true) async -> KeptLink? {
+            let link = KeeperLink(socket: socket, admits: { _ in signed }, launch: nil)
+            return (try? await link.start()) == nil ? nil : link
+        }
+
+        /// `keeps`: Stay connected after Search quits, on unless said.
+        func apple(_ pairings: Pairings, keeps: @escaping () -> Bool = { true }) -> ApplePasswords {
+            ApplePasswords(makeLink: { self.link() }, pairings: pairings, findKept: { await self.found() }, keeps: keeps)
+        }
+
+        deinit { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    /// Paired, Search quits and starts again: the helper is the same one,
+    /// still held, and the next Search goes on with the pairing, no code
+    /// asked for. Disconnect then ends the keeper and the helper, and
+    /// forgets the pairing.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testPairingOutlivesAQuit() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        XCTAssertEqual(first.state, .paired, first.trouble ?? "")
+        XCTAssertEqual(pairings.kept?.helper, kept.keeper.helperID)
+        let keeping = await settle { kept.keeper.keeping }
+        XCTAssertTrue(keeping, "the keeper is told to outlive Search")
+
+        first.quitting()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(kept.ended, "the keeper goes on")
+        XCTAssertFalse(fake.stopped, "and so does the helper")
+        XCTAssertFalse(fake.ended, "never told goodbye")
+        XCTAssertNotNil(pairings.kept)
+
+        let second = kept.apple(pairings)
+        await second.resume()
+        XCTAssertEqual(second.state, .paired, "no code asked for")
+        XCTAssertEqual(fake.handshakes, 1)
+        let names = await second.logins(for: "accounts.example.test", tab: UUID())
+        XCTAssertEqual(names.map(\.user), ["ada@example.test"])
+
+        second.disconnect()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+        XCTAssertTrue(fake.ended)
+        XCTAssertTrue(fake.stopped)
+        XCTAssertNil(pairings.kept)
+    }
+
+    /// A kept pairing has no time limit (Drice, 3 Dec: re-typing the code
+    /// is the pain): Search away, the keeper waits with no timer, and goes
+    /// on through quit after quit until the pairing is let go.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeptPairingHasNoTimeLimit() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake, waits: 0.3)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        XCTAssertEqual(first.state, .paired, first.trouble ?? "")
+        _ = await settle { kept.keeper.keeping }
+
+        var last = first
+        for round in 1...3 {
+            last.quitting()
+            // Far past the 0.3 s a keeper not yet kept waits.
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            XCTAssertFalse(kept.ended, "round \(round): kept past the quit")
+            XCTAssertFalse(kept.keeper.waitsWithALimit, "round \(round): no timer once kept")
+            let next = kept.apple(pairings)
+            await next.resume()
+            XCTAssertEqual(next.state, .paired, "round \(round): no code")
+            last = next
+        }
+        XCTAssertEqual(fake.handshakes, 1, "one code for all of them")
+        last.disconnect()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended, "let go: the keeper ends")
+        XCTAssertTrue(fake.stopped, "and the helper with it")
+        XCTAssertNil(pairings.kept)
+    }
+
+    /// Search moved to the Trash: the keeper, holding the helper for it,
+    /// ends once it finds Search gone twice in a row (not just mid-update).
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeeperEndsOnceSearchIsGone() async {
+        let fake = FakeHelper(code: "246810")
+        var there = true
+        var asked = 0
+        let kept = Keeping(fake, nudgeEvery: 0.15, installed: { asked += 1; return there })
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let apple = kept.apple(pairings)
+        await apple.connect()
+        await apple.enter("246810")
+        _ = await settle { kept.keeper.keeping }
+        apple.quitting()
+        let checked = await settle { asked >= 2 }
+        XCTAssertTrue(checked, "asked while Search is away")
+        XCTAssertFalse(kept.ended, "Search still there")
+        there = false
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended, "Search gone: the keeper ends")
+        XCTAssertTrue(fake.stopped)
+    }
+
+    /// A keeper whose socket file is deleted, or replaced by another's,
+    /// can't be told to stop any more: it ends at its next keep-alive, and
+    /// leaves a replacement where it is.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeeperWhoseSocketIsGoneEnds() async throws {
+        for how in ["deleted", "replaced"] {
+            let fake = FakeHelper(code: "246810")
+            let kept = Keeping(fake, nudgeEvery: 0.15)
+            let started = await kept.keeper.start()
+            XCTAssertTrue(started, how)
+            let pairings = Pairings()
+            let apple = kept.apple(pairings)
+            await apple.connect()
+            await apple.enter("246810")
+            _ = await settle { kept.keeper.keeping }
+            apple.quitting()
+            XCTAssertTrue(kept.keeper.socketIsOurs(), how)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            XCTAssertFalse(kept.ended, "\(how): its socket still there")
+            unlink(kept.socket.path)
+            var other: Int32 = -1
+            if how == "replaced" {
+                other = try XCTUnwrap(AgentControl.listen(folder: kept.folder, socket: kept.socket))
+            }
+            let ended = await settle { kept.ended }
+            XCTAssertTrue(ended, how)
+            XCTAssertTrue(fake.stopped, how)
+            if how == "replaced" {
+                XCTAssertNotNil(AppleKeeper.identity(of: kept.socket), "the other socket is left alone")
+                close(other)
+            }
+        }
+    }
+
+    /// A keeper still running with no pairing kept for it (its Search
+    /// crashed before saying) is let go by the next Search: it would
+    /// otherwise wait with no time limit.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeeperWithNothingKeptIsLetGo() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        guard let link = await kept.found() else { return XCTFail("no keeper") }
+        link.keep(Data(repeating: 3, count: 32))
+        link.detach()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(kept.ended)
+        let next = kept.apple(Pairings())
+        await next.resume()
+        XCTAssertEqual(next.state, .idle)
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+        XCTAssertTrue(fake.stopped)
+    }
+
+    /// A keeper no Search ever reaches (the one that started it gave up
+    /// waiting, or quit) ends with its helper after the same wait.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeeperNoSearchReachesEnds() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake, waits: 0.3)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+        XCTAssertTrue(fake.stopped)
+    }
+
+    /// A new pairing with a keeper that already keeps one (Connect chosen
+    /// before the pick-up) gives it the new secret, which the next Search
+    /// then asks it to prove.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testANewPairingGivesTheKeeperItsSecret() async {
+        let kept = Keeping(FakeHelper(code: "246810"))
+        _ = await kept.keeper.start()
+        let old = Data(repeating: 1, count: 32), new = Data(repeating: 2, count: 32)
+        for secret in [old, new] {
+            guard let link = await kept.found() else { return XCTFail("no keeper") }
+            link.keep(secret)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            link.detach()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard let next = await kept.found() else { return XCTFail("no keeper") }
+        let holds = await next.identified(within: 3)
+        XCTAssertEqual(holds, kept.keeper.helperID)
+        XCTAssertTrue(next.proves(new))
+        XCTAssertFalse(next.proves(old))
+        next.stop()
+    }
+
+    /// Updated: the keeper runs the Search from before the update, whose
+    /// files the update moved aside and deleted, so its signature can't be
+    /// checked any more. The next Search still knows it, by what the Search
+    /// that paired gave it, and goes on with no code.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeeperFromBeforeAnUpdateIsStillKnown() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        XCTAssertEqual(first.state, .paired)
+        _ = await settle { kept.keeper.keeping }
+        first.quitting()
+
+        let updated = ApplePasswords(makeLink: { kept.link() }, pairings: pairings,
+                                     findKept: { await kept.found(signed: false) }, keeps: { true })
+        await updated.resume()
+        XCTAssertEqual(updated.state, .paired, "no code asked for after an update")
+        XCTAssertEqual(fake.handshakes, 1)
+        updated.disconnect()
+    }
+
+    /// Something at the keeper's socket that can't prove it holds the
+    /// secret kept with the pairing is never taken for the keeper: nothing
+    /// is picked up, the pairing is forgotten, and it is told to end.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAKeeperThatCantProveItselfIsNotTrusted() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        _ = await settle { kept.keeper.keeping }
+        first.quitting()
+        guard let saved = pairings.kept else { return XCTFail("not kept") }
+        pairings.kept = KeptPairing(helper: saved.helper, tid: saved.tid, base64: saved.base64, secret: saved.secret,
+                                    fillsCodes: saved.fillsCodes, keeper: Data(repeating: 7, count: 32))
+
+        let next = ApplePasswords(makeLink: { kept.link() }, pairings: pairings,
+                                  findKept: { await kept.found(signed: false) }, keeps: { true })
+        await next.resume()
+        XCTAssertEqual(next.state, .idle)
+        XCTAssertNil(pairings.kept)
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+    }
+
+    /// Connect chosen while the kept pairing is still being picked up waits
+    /// for it: the same helper, no second pairing, no code.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testConnectWaitsForThePickUp() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        _ = await settle { kept.keeper.keeping }
+        first.quitting()
+
+        let second = kept.apple(pairings)
+        async let picking: Void = second.resume()
+        await Task.yield()
+        await second.connect()
+        await picking
+        XCTAssertEqual(second.state, .paired)
+        XCTAssertNil(second.trouble)
+        XCTAssertEqual(fake.handshakes, 1)
+        second.disconnect()
+    }
+
+    /// Connect finding a keeper it can't vouch for (one an update left
+    /// running, its pairing given up): that keeper is told to end and a new
+    /// one started, rather than Connect failing until a restart.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testConnectEndsAKeeperItCantVouchFor() async {
+        let stale = Keeping(FakeHelper(code: "111111"))
+        let staleStarted = await stale.keeper.start()
+        XCTAssertTrue(staleStarted)
+        let fresh = FakeHelper(code: "246810")
+        var started: AppleKeeper?
+        var asked = 0
+        let link = KeeperLink(socket: stale.socket, admits: { _ in asked += 1; return asked > 1 }, launch: {
+            let keeper = AppleKeeper(helper: fresh, admits: { _ in true }, folder: stale.folder, socket: stale.socket,
+                                     onEnd: {})
+            started = keeper
+            Task { @MainActor in _ = await keeper.start() }
+            return { true }
+        })
+        let apple = ApplePasswords(makeLink: { link })
+        await apple.connect()
+        XCTAssertTrue(stale.ended, "the keeper it couldn't vouch for ended")
+        XCTAssertNotNil(started, "a new one started")
+        XCTAssertEqual(apple.state, .code)
+        apple.disconnect()
+    }
+
+    /// Search quits before it got to picking the kept pairing up (or holds
+    /// none at all): the pairing is left for the next one, not forgotten.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAQuitBeforeThePickUpKeepsThePairing() async {
+        let pairings = Pairings()
+        pairings.kept = KeptPairing(helper: "h", tid: "0x80", base64: false, secret: Data(repeating: 1, count: 32), fillsCodes: false,
+                                  keeper: Data(repeating: 2, count: 32))
+        let idle = ApplePasswords(makeLink: { throw ApplePasswordsError.gone }, pairings: pairings, findKept: { nil })
+        idle.quitting()
+        XCTAssertNotNil(pairings.kept)
+    }
+
+    /// A pairing kept for a helper that is gone (the Mac restarted, the
+    /// helper ended): forgotten, nothing pretends to be paired, and a keeper
+    /// holding some other helper is let go.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testKeptPairingOfAGoneHelperIsForgotten() async {
+        let lost = KeptPairing(helper: "gone", tid: "0x80", base64: false, secret: Data(repeating: 1, count: 32), fillsCodes: false,
+                                  keeper: Data(repeating: 2, count: 32))
+        let pairings = Pairings()
+        pairings.kept = lost
+        let nobody = ApplePasswords(makeLink: { throw ApplePasswordsError.gone }, pairings: pairings, findKept: { nil })
+        await nobody.resume()
+        XCTAssertEqual(nobody.state, .idle)
+        XCTAssertNil(pairings.kept)
+
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        pairings.kept = lost
+        let other = kept.apple(pairings)
+        await other.resume()
+        XCTAssertEqual(other.state, .idle)
+        XCTAssertNil(pairings.kept)
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended, "a keeper whose helper nobody is paired with ends")
+    }
+
+    /// Nowhere to keep the pairing (a copy built without Search's profile):
+    /// the keeper ends with Search, as a pairing always did.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testWithoutAKeychainThePairingEndsWithSearch() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        pairings.keychain = false
+        let apple = kept.apple(pairings)
+        await apple.connect()
+        await apple.enter("246810")
+        XCTAssertEqual(apple.state, .paired)
+        XCTAssertFalse(kept.keeper.keeping)
+        apple.quitting()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+        XCTAssertTrue(fake.stopped)
+    }
+
+    /// Stay connected after Search quits set to No, as it is unless chosen:
+    /// the helper is Search's own child, no keeper is started, and a pairing
+    /// made through one anyway is neither kept nor left running at the quit.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testWithStayConnectedOffNoKeeperOutlivesSearch() async {
+        // A KeeperLink's socket is in Search's folder: the test world's.
+        TestWorld.enter()
+        let program = URL(fileURLWithPath: "/usr/bin/true")
+        XCTAssertTrue(ApplePasswords.link(to: program, kept: false) is HelperLink)
+        XCTAssertTrue(ApplePasswords.link(to: program, kept: true) is KeeperLink)
+
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let apple = kept.apple(pairings, keeps: { false })
+        await apple.connect()
+        await apple.enter("246810")
+        XCTAssertEqual(apple.state, .paired)
+        XCTAssertNil(pairings.kept, "nothing kept")
+        XCTAssertFalse(apple.kept)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(kept.keeper.keeping)
+        apple.quitting()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended, "ends with Search")
+        XCTAssertTrue(fake.stopped)
+    }
+
+    /// Switched off while paired, or before the next Search: the keeper
+    /// ends with Search, or as the next one starts, and the pairing is
+    /// forgotten.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testSwitchedOffTheKeeperEnds() async {
+        for when in ["paired", "next launch"] {
+            let fake = FakeHelper(code: "246810")
+            let kept = Keeping(fake)
+            let started = await kept.keeper.start()
+            XCTAssertTrue(started)
+            let pairings = Pairings()
+            var chosen = true
+            let first = kept.apple(pairings, keeps: { chosen })
+            await first.connect()
+            await first.enter("246810")
+            XCTAssertNotNil(pairings.kept, when)
+            _ = await settle { kept.keeper.keeping }
+            if when == "paired" {
+                chosen = false
+                first.quitting()
+            } else {
+                first.quitting()
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                XCTAssertFalse(kept.ended, when)
+                let next = kept.apple(pairings, keeps: { false })
+                await next.resume()
+                XCTAssertEqual(next.state, .idle, when)
+            }
+            let ended = await settle { kept.ended }
+            XCTAssertTrue(ended, when)
+            XCTAssertTrue(fake.stopped, when)
+            XCTAssertNil(pairings.kept, when)
+        }
+    }
+
+    /// While Search is away the keeper gives the helper the keep-alive
+    /// Search would (#1122), and stops once a Search is back.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testTheKeeperKeepsTheHelperAwakeWhileSearchIsAway() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake, nudgeEvery: 0.2)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        XCTAssertEqual(first.state, .paired, first.trouble ?? "")
+        _ = await settle { kept.keeper.keeping }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(fake.tabEvents.count, 0, "not while Search is there")
+
+        first.quitting()
+        let nudged = await settle { fake.tabEvents.count >= 2 }
+        XCTAssertTrue(nudged, "nudged while Search is away")
+        XCTAssertEqual(Set(fake.tabEvents.last?.keys.map { $0 } ?? []), ["cmd", "tabId", "event"], "nothing about a page")
+
+        let second = kept.apple(pairings)
+        await second.resume()
+        XCTAssertEqual(second.state, .paired)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let back = fake.tabEvents.count
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(fake.tabEvents.count, back, "not once a Search is back")
+        second.disconnect(because: "test")
+    }
+
+    /// Stay connected switched while paired reaches the keeper at once:
+    /// off, it ends with this Search and the pairing is forgotten; on
+    /// again, the pairing is kept again.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testStayConnectedSwitchedWhilePairedReachesTheKeeper() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        var chosen = true
+        let apple = kept.apple(pairings, keeps: { chosen })
+        await apple.connect()
+        await apple.enter("246810")
+        XCTAssertEqual(apple.state, .paired, apple.trouble ?? "")
+        _ = await settle { kept.keeper.keeping }
+
+        chosen = false
+        apple.keepChanged()
+        let released = await settle { !kept.keeper.keeping }
+        XCTAssertTrue(released, "off: the keeper ends with this Search")
+        XCTAssertNil(pairings.kept)
+        XCTAssertFalse(apple.kept)
+        XCTAssertEqual(apple.state, .paired, "still paired until Search quits")
+
+        chosen = true
+        apple.keepChanged()
+        let again = await settle { kept.keeper.keeping }
+        XCTAssertTrue(again, "on again: kept again")
+        XCTAssertNotNil(pairings.kept)
+        XCTAssertTrue(apple.kept)
+        apple.disconnect(because: "test")
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+    }
+
+    /// Stay connected turned on after pairing through Search's own helper
+    /// (as Connect does with the switch off): that helper can't be handed
+    /// to a keeper, so the pairing still ends with Search. Settings says so
+    /// rather than reading as kept, and Connect again pairs through a
+    /// keeper, which then outlives the quit (reported by email, 8 Dec:
+    /// "disconnecting even after Stay connected is turned on").
+    @available(macOS 15.4, *)
+    @MainActor
+    func testStayConnectedTurnedOnAfterPairingSaysSoAndConnectAgainKeepsIt() async {
+        let own = FakeHelper(code: "135790")
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        var chosen = false
+        // As ApplePasswords.link(to:kept:) chooses: a keeper only with the switch on.
+        func make() -> ApplePasswords {
+            ApplePasswords(makeLink: { chosen ? kept.link() as AppleLink : own }, pairings: pairings,
+                           findKept: { await kept.found() }, keeps: { chosen })
+        }
+        let apple = make()
+        await apple.connect()
+        await apple.enter("135790")
+        XCTAssertEqual(apple.state, .paired, apple.trouble ?? "")
+        XCTAssertFalse(apple.keptFromNextConnect, "switch off: nothing to say")
+
+        chosen = true
+        apple.keepChanged()
+        XCTAssertFalse(apple.kept, "Search's own helper can't be kept")
+        XCTAssertNil(pairings.kept)
+        XCTAssertTrue(apple.keptFromNextConnect, "Settings says this pairing still ends with Search")
+        let detail = ApplePasswordsCard.connectedDetail(kept: false, fromNextConnect: true, fillsPasswords: true)
+        XCTAssertTrue(detail.hasPrefix("Until Search quits"))
+        XCTAssertTrue(detail.contains("Connect again"))
+
+        await apple.reconnect()
+        XCTAssertTrue(own.stopped, "Search's own helper let go")
+        XCTAssertEqual(apple.state, .code, apple.trouble ?? "")
+        await apple.enter("246810")
+        XCTAssertEqual(apple.state, .paired, apple.trouble ?? "")
+        XCTAssertTrue(apple.kept)
+        XCTAssertNotNil(pairings.kept)
+        XCTAssertFalse(apple.keptFromNextConnect)
+        let keeping = await settle { kept.keeper.keeping }
+        XCTAssertTrue(keeping)
+
+        apple.quitting()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(kept.ended, "the keeper outlives the quit")
+        let next = make()
+        await next.resume()
+        XCTAssertEqual(next.state, .paired, "no code at the next launch")
+        XCTAssertEqual(fake.handshakes, 1)
+        next.disconnect()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+    }
+
+    /// The next Search reaching the keeper while the last one is still
+    /// connected (quitting, not yet gone): the keeper takes one Search at a
+    /// time and turns it away. The pairing is asked for again until the last
+    /// one lets go, not forgotten with its keeper ended.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAPickUpTurnedAwayWhileTheLastSearchQuitsIsTriedAgain() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        XCTAssertEqual(first.state, .paired, first.trouble ?? "")
+        _ = await settle { kept.keeper.keeping }
+
+        let second = kept.apple(pairings)
+        async let picking: Void = second.resume()
+        // The first still holds the keeper for a moment, then quits.
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertNotNil(pairings.kept, "not forgotten while the last Search is letting go")
+        first.quitting()
+        await picking
+        XCTAssertEqual(second.state, .paired, "picked up once the last Search let go")
+        XCTAssertNotNil(pairings.kept)
+        XCTAssertFalse(kept.ended)
+        XCTAssertEqual(fake.handshakes, 1)
+        second.disconnect()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+    }
+
+    /// Apple Passwords, or Stay connected, turned off in Settings while the
+    /// last Search's pairing is being picked up: the pick-up doesn't pair
+    /// anyway. The kept pairing is forgotten and its keeper ended.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testTurnedOffDuringThePickUpPairsNothing() async {
+        TestWorld.enter()
+        for which in ["Apple Passwords", "Stay connected"] {
+            let prefs = Preferences()
+            prefs.applePasswords = true
+            prefs.appleStaysConnected = true
+            defer { prefs.applePasswords = false; prefs.appleStaysConnected = false }
+            let fake = FakeHelper(code: "246810")
+            let kept = Keeping(fake)
+            let started = await kept.keeper.start()
+            XCTAssertTrue(started, which)
+            let pairings = Pairings()
+            let first = kept.apple(pairings)
+            await first.connect()
+            await first.enter("246810")
+            _ = await settle { kept.keeper.keeping }
+            first.quitting()
+
+            let second = ApplePasswords(makeLink: { kept.link() }, prefs: prefs, pairings: pairings, findKept: {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                return await kept.found()
+            })
+            async let picking: Void = second.resume()
+            let pending = await settle { second.pickingUp }
+            XCTAssertTrue(pending, which)
+            if which == "Apple Passwords" { prefs.applePasswords = false } else { prefs.appleStaysConnected = false }
+            await picking
+            XCTAssertEqual(second.state, .idle, which)
+            XCTAssertNil(pairings.kept, which)
+            let ended = await settle { kept.ended }
+            XCTAssertTrue(ended, "\(which): the keeper let go")
+            XCTAssertTrue(fake.stopped, which)
+        }
+    }
+
+    /// A keeper connection that timed out without an answer is closed
+    /// before the pick-up asks again: left open, it would hold the keeper,
+    /// which takes one Search at a time, and every retry would be refused.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testAPickUpClosesAConnectionThatTimedOutBeforeAskingAgain() async throws {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        _ = await settle { kept.keeper.keeping }
+        first.quitting()
+
+        // Something that takes the connection and never answers.
+        let silent = kept.folder.appendingPathComponent("silent.sock")
+        let listener = try XCTUnwrap(AgentControl.listen(folder: kept.folder, socket: silent))
+        defer { close(listener) }
+        var taken: Int32 = -1
+        var closedByPeer = false
+        let accepting = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
+        var reading: DispatchSourceRead?
+        accepting.setEventHandler {
+            taken = accept(listener, nil, nil)
+            guard taken >= 0 else { return }
+            let source = DispatchSource.makeReadSource(fileDescriptor: taken, queue: .main)
+            source.setEventHandler {
+                var byte = [UInt8](repeating: 0, count: 4096)
+                if recv(taken, &byte, byte.count, 0) == 0 { closedByPeer = true; source.cancel() }
+            }
+            source.resume()
+            reading = source
+        }
+        accepting.resume()
+        defer { accepting.cancel(); reading?.cancel(); if taken >= 0 { close(taken) } }
+
+        var asked = 0
+        let second = ApplePasswords(makeLink: { kept.link() }, pairings: pairings, findKept: {
+            asked += 1
+            if asked == 1 {
+                let link = KeeperLink(socket: silent, admits: { _ in true }, launch: nil)
+                return (try? await link.start()) == nil ? nil : link
+            }
+            return await kept.found()
+        }, keeps: { true }, identifyWithin: 0.3)
+        await second.resume()
+        XCTAssertTrue(closedByPeer, "the connection that timed out was closed")
+        XCTAssertEqual(second.state, .paired, "then picked up")
+        XCTAssertFalse(kept.ended)
+        second.disconnect()
+        _ = await settle { kept.ended }
+    }
+
+    /// Connect waiting on the pick-up, then cancelled (the card's Cancel):
+    /// a pick-up that then fails doesn't go on to start a helper and show a
+    /// code with no card left to type it into.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testACancelledConnectWaitingOnThePickUpStartsNothing() async {
+        let pairings = Pairings()
+        pairings.kept = KeptPairing(helper: "h", tid: "0x80", base64: false, secret: Data(repeating: 1, count: 32),
+                                    fillsCodes: false, keeper: Data(repeating: 2, count: 32))
+        var made = 0
+        let apple = ApplePasswords(makeLink: { made += 1; return FakeHelper(code: "246810") }, pairings: pairings, findKept: {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return nil
+        }, keeps: { true })
+        async let picking: Void = apple.resume()
+        let pending = await settle { apple.pickingUp }
+        XCTAssertTrue(pending)
+        async let connecting: Void = apple.connect()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        apple.disconnect()
+        await picking
+        await connecting
+        XCTAssertEqual(made, 0, "no helper started")
+        XCTAssertEqual(apple.state, .idle)
+    }
+
+    /// A pairing card cancelled while the last Search's pairing is still
+    /// being picked up (Connect waits on the pick-up) has nothing to let
+    /// go: the kept pairing isn't forgotten under the pick-up, nor its
+    /// keeper ended.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testACancelDuringThePickUpKeepsTheKeptPairing() async {
+        let fake = FakeHelper(code: "246810")
+        let kept = Keeping(fake)
+        let started = await kept.keeper.start()
+        XCTAssertTrue(started)
+        let pairings = Pairings()
+        let first = kept.apple(pairings)
+        await first.connect()
+        await first.enter("246810")
+        _ = await settle { kept.keeper.keeping }
+        first.quitting()
+
+        // A pick-up that takes a moment, as finding the keeper can.
+        let second = ApplePasswords(makeLink: { kept.link() }, pairings: pairings, findKept: {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return await kept.found()
+        }, keeps: { true })
+        async let picking: Void = second.resume()
+        let pending = await settle { second.pickingUp }
+        XCTAssertTrue(pending)
+        second.disconnect()
+        await picking
+        XCTAssertEqual(second.state, .paired, "picked up, no code")
+        XCTAssertNotNil(pairings.kept)
+        XCTAssertFalse(kept.ended)
+        second.disconnect()
+        let ended = await settle { kept.ended }
+        XCTAssertTrue(ended)
+    }
+
+    /// A process not signed as Search is closed at once: it isn't told even
+    /// which helper the keeper holds, and the keeper goes on for Search.
+    /// The socket's folder is the user's alone.
+    @available(macOS 15.4, *)
+    @MainActor
+    func testTheKeeperTalksOnlyToSearch() async throws {
+        let fake = FakeHelper(code: "246810")
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("k-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let socket = folder.appendingPathComponent("k.sock")
+        let keeper = AppleKeeper(helper: fake, admits: { _ in false }, folder: folder, socket: socket, onEnd: {})
+        let started = await keeper.start()
+        XCTAssertTrue(started)
+        let mode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o700)
+
+        let other = KeeperLink(socket: socket, admits: { _ in true }, launch: nil)
+        try? await other.start()
+        let told = await other.identified(within: 2)
+        XCTAssertNil(told, "closed before a word")
+        XCTAssertFalse(keeper.ended, "and the keeper goes on")
+        keeper.end("test")
     }
 
     func testHelperThatWontRunSaysSo() async {

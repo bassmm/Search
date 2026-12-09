@@ -9,17 +9,36 @@ struct PopupGesture {
     private var recorded = false
     private var time: TimeInterval = 0
     private var consumed = false
+    /// Whether this interaction already handed a link to another app.
+    private var handed = false
+    /// The interaction was on the page itself, not in one of its frames.
+    private var onPage = false
     private var input = false
     private var menu = false
     /// The interaction was the middle button: a window the page opens for
     /// it goes behind, as a middle-clicked link's tab does (#1243).
     private(set) var middle = false
+    // ⌘ or ⇧ was held for it (#1888). WebKit hands a window the
+    // page opens over with no modifier flags, so the press says.
+    private(set) var command = false
+    private(set) var shift = false
+    /// The window this interaction grants goes behind: for the middle
+    /// button or ⌘, as a link's tab would, unless ⇧ brings it forward.
+    var behind: Bool { (middle || command) && !shift }
+    /// A key was held: not a plain click.
+    var held: Bool { command || shift }
+    /// The interaction was a press of the mouse, not a key or a menu, and
+    /// the link it was on, if any (see PopUnders).
+    private(set) var pointer = false
+    private(set) var link: URL?
     /// Which interaction this is, kept across clear(), and the tab the
     /// page's own window for it became (see opened(_:) and claim()).
     private var serial = 0
     private var made: (serial: Int, tab: UUID)?
 
-    mutating func record(origin: String?, kind: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    mutating func record(origin: String?, kind: String, mainFrame: Bool = false, command: Bool = false, shift: Bool = false,
+                         pointer: Bool = false, link: URL? = nil,
+                         now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         // A press of the middle button is an input like any other; it only
         // says where the window it grants goes.
         let pressedMiddle = kind == "middle"
@@ -28,7 +47,8 @@ struct PopupGesture {
         // grant a second window after the first event already opened one,
         // even when the button was held for most of the activation window.
         if kind != "input", input, self.origin == origin, now >= time, now - time <= 5 {
-            if kind == "menu" { menu = true }
+            if kind == "menu" { menu = true; self.pointer = false }
+            if self.link == nil { self.link = link }
             return
         }
         self.origin = origin
@@ -36,9 +56,15 @@ struct PopupGesture {
         recorded = true
         time = now
         consumed = false
+        handed = false
+        onPage = mainFrame
         input = kind != "click"
         menu = kind == "menu"
         middle = pressedMiddle
+        self.command = command
+        self.shift = shift
+        self.pointer = pointer && kind != "menu"
+        self.link = link
     }
 
     mutating func take(origin: String?, mainFrame: Bool = false, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
@@ -65,6 +91,22 @@ struct PopupGesture {
     /// PointerLock) but opens nothing.
     func recent(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         recorded && now >= time && now - time <= 5
+    }
+
+    /// A link for another app (ms-excel:, zoommtg:…) asked for by a frame of
+    /// another site, right after a real click or key in that very frame:
+    /// Excel and Word for the web, in their officeapps.live.com frame on a
+    /// SharePoint page, hand "Open in Desktop App" over this way, from a
+    /// script a moment after the click (idea 1215). Or right after one on
+    /// the page itself: OneDrive's own Open in app, on its page, has Word's
+    /// frame of another site hand the link over (idea 1315). Never after a
+    /// click in another of the page's frames. Once per interaction, and
+    /// apart from the one window it grants (take()).
+    mutating func takeHandOff(origin: String?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard recorded, origin != nil, self.origin == origin || onPage,
+              !handed, now >= time, now - time <= 5 else { return false }
+        handed = true
+        return true
     }
 
     mutating func clear() {
@@ -98,6 +140,24 @@ struct PopupGesture {
         menu = false
         guard recorded, !consumed, now >= time else { return }
         time = now
+    }
+
+    /// Whether a main-frame navigation leaves the page's document, which
+    /// takes the interaction with it. A jump to a #fragment of the same
+    /// address stays in the document, as in Safari and Chrome: a page that
+    /// sets location.hash on a click and then opens its sign-in window had
+    /// the window refused (idea 1200, Teams' "sign in again" banner did
+    /// nothing). A reload or a POST to the same address is a new document.
+    nonisolated static func leavesDocument(to url: URL?, from current: URL?, reload: Bool, method: String?) -> Bool {
+        guard !reload, (method ?? "GET").uppercased() == "GET",
+              let url, let current, url.fragment != nil else { return true }
+        func bare(_ u: URL) -> String? {
+            var parts = URLComponents(url: u, resolvingAgainstBaseURL: false)
+            parts?.fragment = nil
+            return parts?.string
+        }
+        guard let to = bare(url), let from = bare(current) else { return true }
+        return to != from
     }
 
     static func origin(_ info: WKFrameInfo) -> String? {
@@ -135,9 +195,26 @@ final class PopupGestureRelay: NSObject, WKScriptMessageHandler {
         // Enter can produce trusted clicks while held; those clicks have no
         // repeat flag. The initial keydown already supplied their one grant.
         if (e.type === 'click' && e.detail === 0 && keys.size) return;
+        // And the keys held for it, which say where its window goes (#1888);
+        // for a press of the mouse, '+mouse' and the link it was on, if any
+        // (see PopUnders), after a line break.
+        // A click Enter or Space makes on a focused link or button has no
+        // count of presses (detail 0): a key's, not the mouse's.
+        const mouse = e.type === 'mousedown' || e.type === 'contextmenu' || (e.type === 'click' && e.detail > 0);
+        let href = '';
+        if (mouse || e.key === 'Enter') {
+          for (const el of (typeof e.composedPath === 'function' ? e.composedPath() : [])) {
+            const tag = el.tagName ? el.tagName.toLowerCase() : '';
+            if (tag !== 'a' && tag !== 'area') continue;
+            try { href = typeof el.href === 'string' ? el.href : new URL(el.href.baseVal, el.baseURI).href; } catch (x) {}
+            break;
+          }
+        }
         window.webkit.messageHandlers.officePopupGesture.postMessage(
-          e.type === 'click' ? 'click' : e.type === 'contextmenu' ? 'menu'
-            : e.type === 'mousedown' && e.button === 1 ? 'middle' : 'input');
+          (e.type === 'click' ? 'click' : e.type === 'contextmenu' ? 'menu'
+            : e.type === 'mousedown' && e.button === 1 ? 'middle' : 'input')
+          + (e.metaKey ? '+cmd' : '') + (e.shiftKey ? '+shift' : '') + (mouse ? '+mouse' : '')
+          + (href ? '\\n' + href.slice(0, 2000) : ''));
       }
       addEventListener('mousedown', note, true);
       addEventListener('keydown', note, true);
@@ -162,11 +239,25 @@ final class PopupGestureRelay: NSObject, WKScriptMessageHandler {
         (webView.navigationDelegate as? Browser)?.popupTab(for: webView)
     }
 
+    /// "input", or "input+cmd+shift" with the keys held (#1888), "+mouse"
+    /// for a press of the mouse, and the link it was on after a line break.
+    nonisolated static func read(_ body: String) -> (kind: String, command: Bool, shift: Bool, mouse: Bool, link: URL?)? {
+        let lines = body.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let parts = (lines.first.map(String.init) ?? "").split(separator: "+").map(String.init)
+        guard let kind = parts.first, ["input", "middle", "click", "menu"].contains(kind),
+              Set(parts.dropFirst()).isSubset(of: ["cmd", "shift", "mouse"]) else { return nil }
+        let link = lines.count > 1 ? URL(string: String(lines[1])) : nil
+        return (kind, parts.contains("cmd"), parts.contains("shift"), parts.contains("mouse"), link)
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let kind = message.body as? String, ["input", "middle", "click", "menu"].contains(kind) else { return }
+        guard let body = message.body as? String, let press = Self.read(body) else { return }
         MainActor.assumeIsolated {
             guard let webView = message.webView, let tab = Self.tab(for: webView) else { return }
-            tab.popupGesture.record(origin: PopupGesture.origin(message.frameInfo), kind: kind)
+            tab.popupGesture.record(origin: PopupGesture.origin(message.frameInfo), kind: press.kind,
+                                     mainFrame: message.frameInfo.isMainFrame,
+                                     command: press.command, shift: press.shift,
+                                     pointer: press.mouse, link: press.link)
         }
     }
 }

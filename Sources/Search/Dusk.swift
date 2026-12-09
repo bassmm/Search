@@ -78,7 +78,7 @@ final class Dusk: ObservableObject {
     /// hasn't been measured yet (it is then taken for light, which is what
     /// gets it darkened).
     func choose(_ darkened: Bool, for host: String, native: Bool?) {
-        let measured = !(native ?? false)
+        let measured = !Dusk.leftAlone(host) && !(native ?? false)
         if darkened == measured { sites[host] = nil } else { sites[host] = darkened }
         Store.settings.set(sites, forKey: "dusk.sites")
         revision += 1
@@ -97,20 +97,20 @@ final class Dusk: ObservableObject {
     func wanted(_ host: String?) -> Bool {
         guard active, Dusk.frameIsDark, let host else { return false }
         if let chosen = sites[host] { return chosen }
-        return seen[host] == false
+        return !Dusk.leftAlone(host) && seen[host] == false
     }
 
     /// Whether a page on `host` is still to be looked at, from outside it
     /// (see look): on, Search dark, and neither switched nor known light.
     func unsure(_ host: String?) -> Bool {
-        guard active, Dusk.frameIsDark, let host, sites[host] == nil else { return false }
+        guard active, Dusk.frameIsDark, let host, sites[host] == nil, !Dusk.leftAlone(host) else { return false }
         return seen[host] != false
     }
 
     /// For each new document on `host`, or nil. `light`: what the page up
     /// now was just seen to be, for a private tab, which keeps nothing.
     func script(for host: String?, light: Bool = false) -> String? {
-        guard let host, wanted(host) || light && active && Dusk.frameIsDark && sites[host] != false else { return nil }
+        guard let host, wanted(host) || light && active && Dusk.frameIsDark && sites[host] != false && !Dusk.leftAlone(host) else { return nil }
         return Dusk.page(config(for: host, light: light))
     }
 
@@ -133,12 +133,30 @@ final class Dusk: ObservableObject {
         // colours: for comparing the two, set by hand.
         let mode = Store.settings.string(forKey: "dusk.mode") ?? "colours"
         let known: Bool? = light ? false : seen[host]
-        let config: [String: Any] = ["on": true, "host": host, "mode": mode,
+        let config: [String: Any] = ["on": true, "host": host, "mode": mode, "filter": Dusk.filters(host),
                                      "choice": (chosen ?? sites[host]).map { $0 as Any } ?? NSNull(),
                                      "known": known.map { $0 as Any } ?? NSNull()]
         guard let data = try? JSONSerialization.data(withJSONObject: config),
               let json = String(data: data, encoding: .utf8) else { return "{\"on\":false}" }
         return json
+    }
+
+    /// Whether the filter may stand in for the colours on `host`. Not on
+    /// Google's editors (Docs, Sheets, Slides): the document is drawn in a
+    /// canvas and the slides in pictures the filter keeps, so it turned only
+    /// the bars around them over, and the colours give up on their styles.
+    /// There a page the colours can't do is left as the site made it.
+    nonisolated static func filters(_ host: String) -> Bool {
+        host != "docs.google.com"
+    }
+
+    /// Whether `host` is left as its site made it unless ⇧⌘D darkens it:
+    /// Google's editors (Docs, Sheets, Slides). Their sheet and page are a
+    /// canvas the darkening can't reach, so it only ever turned the bars
+    /// around them, while Sheets, darkened, refused to edit a cell ("Try
+    /// reloading", #2196). Nothing goes into them unless asked for.
+    nonisolated static func leftAlone(_ host: String) -> Bool {
+        host == "docs.google.com"
     }
 
     /// Whether a page is dark, from outside it: a picture of what it shows,
@@ -277,7 +295,11 @@ final class Dusk: ObservableObject {
         // frame, so the page is never seen white while they are made. Both
         // change here, in one go, so no frame falls between them.
         var painted = shown && !!paint && paint.ready();
-        filtering = shown && !painted;
+        // Where the filter isn't wanted (Dusk.filters), a page the colours
+        // can't do, or gave up on, is left alone; one they are still making
+        // stays as it is until they are ready.
+        if (shown && !paint && config.filter === false) shown = false;
+        filtering = shown && !painted && config.filter !== false;
         // The filter's sheet only while it shows: a page it doesn't darken
         // has none of ours in it.
         if (filtering) attach();
@@ -483,6 +505,14 @@ final class Dusk: ObservableObject {
         writes.forEach(function (w) { if (!w[0].hasAttribute(w[1])) w[0].setAttribute(w[1], w[2]); });
       };
       var look = function (el) {
+        // An SVG drawing a picture (a slide's thumbnail, a chart with a
+        // photo in it) is one too, under the filter: marked, so it is
+        // turned back whole. An icon, with no picture in it, turns with
+        // the page.
+        if (el.tagName === 'svg' && filtering && !el.hasAttribute(KEEP)) {
+          if (el.querySelector('image')) picture(el, true);
+          return NodeFilter.FILTER_REJECT;
+        }
         if (skip[el.tagName] || el.hasAttribute(filtering ? KEEP : OVER)) return NodeFilter.FILTER_REJECT;
         if (tags[el.tagName]) {
           picture(el, false);
@@ -670,6 +700,9 @@ final class Dusk: ObservableObject {
       // a tab in the background gets none until it is shown, and should be
       // right when it is. The measuring after can wait for one.
       scheme.addEventListener('change', function () { themed = true; apply(); soon(); });
+      // Back or Forward to a page kept whole: the tab still holds what the
+      // page it left said, so this one says it again (#1992).
+      addEventListener('pageshow', function (event) { if (event.persisted) { told = null; tell(); } });
 
       window.__officeDusk = {
         update: function (next) { config = next; apply(); soon(); },

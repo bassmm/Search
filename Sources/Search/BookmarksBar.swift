@@ -1,11 +1,18 @@
 import SwiftUI
 
 extension Browser {
-    /// The bar above the page asked for, for the tab on screen: with
-    /// Settings › Show the bookmarks bar only on new tabs, only while that
-    /// tab is a new one (idea 1082).
+    /// The bar above the page, as asked for the tab on screen and the fold.
     var bookmarksBarForTab: Bool {
-        prefs.bookmarksBar && (!prefs.bookmarksNewTabOnly || (active?.isBlank ?? true))
+        guard prefs.bookmarksBar else { return false }
+        // Folded away, the bar goes with the tabs, except on a new tab when
+        // it is asked for on new tabs only: there it is the way to the
+        // bookmarks with the column out of sight (#1625). With the address in
+        // its row above the page, that row stays when the column folds, and
+        // the bar stays under it, as in other browsers (reported by email).
+        if folded, !prefs.toolbar {
+            return prefs.sidebar && prefs.bookmarksNewTabOnly && active?.isBlank == true
+        }
+        return !prefs.bookmarksNewTabOnly || (active?.isBlank ?? true)
     }
 }
 
@@ -17,7 +24,8 @@ extension Browser {
 //
 // Off unless asked for — Settings › Tabs, or Bookmarks › Show Bookmarks Bar
 // — since the page gives up a strip of its height to it. It goes with the
-// tabs when they fold away (⌘S) and when a video takes the screen.
+// tabs when they fold away (⌘S), except on a new tab with Show the
+// bookmarks bar only on new tabs, or under the address's row above the page. A video filling the screen takes the bar away.
 //
 // Icons only (idea 980), also off unless asked for: every bookmark as its
 // icon alone, its name on hover, as Edge's "Show icons only" and Vivaldi's
@@ -28,10 +36,9 @@ extension Browser {
 struct BookmarksBar: View {
     @ObservedObject var browser: Browser
     let bookmarks: Bookmarks
-    /// On the window's ground, above the page's card, with the tabs down the
-    /// side: the ground's colour and no line of its own, the card's edge
-    /// being the line (see CardEdge).
-    var onFrame = false
+    /// On its own ground, on the window's beside the page's card, or inside
+    /// the card under the address (see RowGround).
+    var ground = RowGround.own
 
     static let height: CGFloat = 30
     /// The space between two on the bar, and the air at its ends.
@@ -125,18 +132,31 @@ struct BookmarksBar: View {
             }
         }
         .background {
-            ZStack {
-                // On glass the window's ground, colour and all, shows
-                // through (Glass.swift).
-                if !browser.glassy { onFrame ? Palette.frame : Palette.ground }
-                // The tabs' wash carried on under them, or the colour
-                // stopped at the bar's edge.
-                if !browser.glassy { SpaceWash(look: browser.wash) }
+            // In the card, the card's own ground.
+            if ground != .card {
+                ZStack {
+                    // On glass the window's ground, colour and all, shows
+                    // through (Glass.swift).
+                    if browser.homeCanShow {
+                        HomeBlend(mix: browser.washMix, atRest: browser.homeBehindChrome) {
+                            ground == .frame ? Palette.frame : Palette.ground
+                        } home: {
+                            Palette.ground.opacity(HomeBackground.chromeTint)
+                        }
+                    } else if !browser.glassy {
+                        ground == .frame ? Palette.frame : Palette.ground
+                    }
+                    // The tabs' wash carried on under them, or the colour
+                    // stopped at the bar's edge.
+                    if !browser.glassy { SpaceWash(look: browser.chromeWash, mix: browser.washMix) }
+                }
             }
         }
         .overlay(alignment: .bottom) {
-            if !onFrame { Rectangle().fill(Palette.hairline).frame(height: 1) }
+            if ground == .own { Rectangle().fill(Palette.hairline).frame(height: 1) }
         }
+        // On a Bold space, its greys, unless the bar has a ground of its own.
+        .transformEnvironment(\.greys) { if browser.boldGround && ground != .own { $0 = .bold } }
     }
 
     /// The » at the bar's end, when some don't fit: a menu of those.
@@ -220,11 +240,18 @@ struct BookmarksBar: View {
 }
 
 /// What a right-click on a bookmark or a folder offers, on the bar above the
-/// page and in the column alike (SideBookmarks).
+/// page and in the column alike (SideBookmarks), and in the list under the
+/// bookmark button and the manager (BookmarkOutline, #1802).
 struct BookmarkActions: View {
     let browser: Browser
     let bookmarks: Bookmarks
     let node: Bookmark
+
+    /// Whether `node` sits in a folder rather than at the top level, so
+    /// Move to can take it out.
+    static func inFolder(_ node: Bookmark, _ roots: [Bookmark]) -> Bool {
+        !roots.contains { $0.id == node.id }
+    }
 
     var body: some View {
         if node.isFolder {
@@ -276,8 +303,14 @@ struct BookmarkActions: View {
     @ViewBuilder
     func moveMenu(_ node: Bookmark) -> some View {
         let targets = Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, node) }
-        if !targets.isEmpty {
+        let inFolder = BookmarkActions.inFolder(node, bookmarks.roots)
+        if !targets.isEmpty || inFolder {
             Menu("Move to") {
+                // Out of its folder, as the manager's menu always offered.
+                if inFolder {
+                    Button("Top Level") { bookmarks.move(node.id, into: nil) }
+                    if !targets.isEmpty { Divider() }
+                }
                 ForEach(targets, id: \.node.id) { target in
                     Button(String(repeating: "   ", count: target.depth) + target.node.title) {
                         bookmarks.move(node.id, into: target.node.id)
@@ -291,13 +324,28 @@ struct BookmarkActions: View {
 /// The bookmarks bar at the top of the column (Settings › Appearance › Tabs
 /// › Show the bookmarks bar in the sidebar), in every space, before the pinned rows:
 /// a row for each bookmark and folder on the bar, and a line under them.
-/// A bookmark opens as it does from the bar; a folder opens as the bar's
-/// menu. With icons only, each is a tile, its name the tooltip.
+/// A bookmark opens as it does from the bar; a folder opens inline, what
+/// it holds indented under it, rather than as the bar's menu. With the
+/// column icons only, each is a tile, its name the tooltip, and a folder
+/// opens as the bar's menu, with no room to set anything in. With the bar's own Show Icons Only, the bookmarks between two
+/// folders are tiles side by side, as many as fit across, and the folders
+/// keep their rows and names, as on the bar.
 struct SideBookmarks: View {
     let browser: Browser
     @ObservedObject var prefs: Preferences
     let bookmarks: Bookmarks
     var compact = false
+    /// With the column of icons opened over the page (Preferences.iconsOpened):
+    /// each mark's name in the room beside it. The marks keep their lines and
+    /// their heights, so opening the names moves nothing down the column.
+    var names = false
+    /// The width the column has for it, inside its margins: how many tiles
+    /// go across with icons only.
+    var room: CGFloat = 0
+    /// Whether it draws its line under it: not with the column's keep line
+    /// (KeepLine) straight after, nothing between them, where the two read
+    /// as one line drawn twice (idea 1255).
+    var lined = true
 
     private static let gap: CGFloat = 2
     /// The line under them, and the air either side of it.
@@ -305,23 +353,100 @@ struct SideBookmarks: View {
 
     /// How tall it is drawn, for the column's sums (SideBar.rowsEnd), which
     /// can't wait for a measurement.
-    static func height(_ count: Int, row: CGFloat) -> CGFloat {
-        count == 0 ? 0 : CGFloat(count) * row + CGFloat(count - 1) * gap + line
+    static func height(_ count: Int, row: CGFloat, lined: Bool = true) -> CGFloat {
+        count == 0 ? 0 : CGFloat(count) * row + CGFloat(count - 1) * gap + (lined ? line : 0)
+    }
+
+    /// One line of it, a row's height: a bookmark or a folder, or with
+    /// icons only a run of bookmarks as tiles; `depth` folders in.
+    struct Line {
+        var nodes: [Bookmark]
+        var depth = 0
+    }
+
+    /// How far a line one folder deeper is set in.
+    static let indent: CGFloat = 14
+    /// With folders open in place, how far a line of tiles is set in: past
+    /// the chevron's room, its icons under the folders' (a row's 10 of
+    /// margin, the chevron's 8 and 4 after it, less half a tile's air).
+    static let treeGutter: CGFloat = 16
+
+    /// What it draws, line by line, each a row's height: a row for each
+    /// bookmark and folder; with icons only (`tiles`), the bookmarks between
+    /// two folders share lines of square tiles, `row` wide, as many as fit
+    /// in `room`, in the bar's order. A line of tiles holds no folder.
+    /// With `open`, the folders in it are
+    /// open in place, what they hold on the lines straight after, set in.
+    static func lines(_ roots: [Bookmark], tiles: Bool, room: CGFloat, row: CGFloat,
+                      open: Set<Bookmark.ID>? = nil) -> [Line] {
+        var lines: [Line] = []
+        func walk(_ nodes: [Bookmark], depth: Int) {
+            let set = indent * CGFloat(depth) + (open == nil ? 0 : treeGutter)
+            let across = max(1, Int((room - set + gap) / (row + gap)))
+            var run: [Bookmark] = []
+            for node in nodes {
+                if node.isFolder || !tiles {
+                    if !run.isEmpty { lines.append(Line(nodes: run, depth: depth)); run = [] }
+                    lines.append(Line(nodes: [node], depth: depth))
+                    if node.isFolder, let open, open.contains(node.id) {
+                        walk(node.children ?? [], depth: depth + 1)
+                    }
+                } else {
+                    run.append(node)
+                    if run.count == across { lines.append(Line(nodes: run, depth: depth)); run = [] }
+                }
+            }
+            if !run.isEmpty { lines.append(Line(nodes: run, depth: depth)) }
+        }
+        walk(roots, depth: 0)
+        return lines
+    }
+
+    /// The folders open in place, or nil while they open as menus: with
+    /// the column icons only, too narrow to set anything in.
+    static func open(_ bookmarks: Bookmarks, compact: Bool) -> Set<Bookmark.ID>? {
+        compact ? nil : bookmarks.sideOpen
+    }
+
+    /// Show Icons Only, in the column: not with the column icons only,
+    /// where every bookmark is a tile already.
+    static func tiles(_ prefs: Preferences, compact: Bool) -> Bool {
+        prefs.bookmarksIconsOnly && !compact
     }
 
     var body: some View {
+        let tiles = SideBookmarks.tiles(prefs, compact: compact)
+        let open = SideBookmarks.open(bookmarks, compact: compact)
+        let lines = SideBookmarks.lines(bookmarks.roots, tiles: tiles, room: room, row: prefs.sideRow, open: open)
         VStack(spacing: 0) {
-            VStack(alignment: compact ? .center : .leading, spacing: SideBookmarks.gap) {
-                ForEach(bookmarks.roots) { node in
-                    Row(browser: browser, prefs: prefs, bookmarks: bookmarks, node: node, compact: compact)
+            VStack(alignment: compact && !names ? .center : .leading, spacing: SideBookmarks.gap) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Group {
+                        if tiles, let first = line.nodes.first, !first.isFolder {
+                            HStack(spacing: SideBookmarks.gap) {
+                                ForEach(line.nodes) { node in
+                                    Row(browser: browser, prefs: prefs, bookmarks: bookmarks, node: node, compact: false, tile: true)
+                                }
+                            }
+                            .padding(.leading, open == nil ? 0 : SideBookmarks.treeGutter)
+                        } else {
+                            ForEach(line.nodes) { node in
+                                Row(browser: browser, prefs: prefs, bookmarks: bookmarks, node: node, compact: compact,
+                                    tree: open != nil, isOpen: open?.contains(node.id) == true, named: names)
+                            }
+                        }
+                    }
+                    .padding(.leading, SideBookmarks.indent * CGFloat(line.depth))
                 }
             }
-            Rectangle()
-                .fill(Palette.hairline)
-                .frame(height: 1)
-                // As wide as the column's own lines (KeepLine).
-                .padding(.horizontal, compact ? 8 : 10)
-                .padding(.vertical, 6)
+            if lined {
+                Rectangle()
+                    .fill(Palette.hairline)
+                    .frame(height: 1)
+                    // As wide as the column's own lines (KeepLine).
+                    .padding(.horizontal, compact ? 8 : 10)
+                    .padding(.vertical, 6)
+            }
         }
         .frame(maxWidth: .infinity)
     }
@@ -333,6 +458,14 @@ struct SideBookmarks: View {
         let bookmarks: Bookmarks
         let node: Bookmark
         let compact: Bool
+        /// One of a line of tiles (Show Icons Only): its icon alone, its
+        /// name on hover.
+        var tile = false
+        /// A folder folds open in place: not with the column icons only.
+        var tree = false
+        var isOpen = false
+        /// Its name beside its mark (the icons opened over the page).
+        var named = false
         @State private var hovering = false
 
         private var url: URL? { node.url.flatMap(URL.init(string:)) }
@@ -340,34 +473,56 @@ struct SideBookmarks: View {
 
         var body: some View {
             Group {
-                if compact {
+                if compact, named {
+                    HStack(spacing: 8) {
+                        mark.frame(width: Metrics.iconTile, height: Metrics.iconTile)
+                        Text(title)
+                            .font(.system(size: prefs.sideTitle))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.trailing, 10)
+                    .frame(height: Metrics.iconTile)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else if compact {
                     mark.frame(width: Metrics.iconTile, height: Metrics.iconTile)
+                } else if tile {
+                    mark.frame(width: prefs.sideRow, height: prefs.sideRow)
                 } else {
                     HStack(spacing: 8) {
+                        if tree {
+                            // Folds open in place, as the pinned folders do.
+                            // A bookmark keeps the chevron's room empty, so
+                            // every icon and name at one depth lines up, as
+                            // in a Finder list.
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(greys.bold ? greys.muted : Palette.muted)
+                                .rotationEffect(.degrees(isOpen ? 90 : 0))
+                                .opacity(node.isFolder ? 1 : 0)
+                                .frame(width: 8)
+                                .padding(.trailing, -4)
+                        }
                         mark.frame(width: 15)
                         Text(title)
                             .font(.system(size: prefs.sideTitle))
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 0)
-                        if node.isFolder {
-                            // Opens as a menu, as on the bar: not a folder
-                            // that folds open in place, as the pinned ones do.
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(Palette.muted)
-                        }
                     }
                     .padding(.horizontal, 10)
                     .frame(height: prefs.sideRow)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.75))
+            .foregroundStyle(greys.bold ? (hovering ? Palette.ink : greys.muted) : prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.75))
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(hovering ? greys.hover : .clear))
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .onTapGesture {
-                if node.isFolder {
+                if node.isFolder && tree {
+                    withAnimation(Motion.glide) { bookmarks.toggleSideOpen(node.id) }
+                } else if node.isFolder {
                     BookmarkMenu.shared.popUp(node)
                 } else if let url {
                     browser.openBookmark(url)
@@ -382,10 +537,11 @@ struct SideBookmarks: View {
             }
             .onHover { hovering = $0 }
             .contextMenu { BookmarkActions(browser: browser, bookmarks: bookmarks, node: node) }
-            .help(compact ? title : (node.url ?? node.title))
+            .help(compact && !named ? title : tile ? BookmarksBar.Item.tip(node, iconsOnly: true) : (node.url ?? node.title))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
             .accessibilityAddTraits(node.isFolder ? .isButton : .isLink)
+            .accessibilityValue(tree && node.isFolder ? (isOpen ? "Open" : "Folded") : "")
         }
 
         @ViewBuilder
@@ -395,8 +551,9 @@ struct SideBookmarks: View {
                     .font(.system(size: compact ? 12 : 11))
                     .foregroundStyle(Palette.muted)
             } else {
-                // Letters or icons, as the tabs show them.
-                Mark(icon: prefs.glyph == .icons ? Favicons.shared.cached(for: node.address) : nil,
+                // Letters or icons, as the tabs show them; a tile its icon,
+                // as on the bar.
+                Mark(icon: tile || prefs.glyph == .icons ? Favicons.shared.cached(for: node.address) : nil,
                      letter: String((node.host ?? "•").prefix(1)).uppercased(), size: compact ? 16 : 15)
             }
         }

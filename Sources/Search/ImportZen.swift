@@ -111,6 +111,15 @@ enum Zen {
         return .init()
     }
 
+    /// A tab whose space the file it came from doesn't name — the session
+    /// store keeps only each tab's workspace id — came into the space on
+    /// screen with the rest, whatever space it was open in (#1872): its
+    /// space's name is read where the spaces themselves were.
+    static func nameSpaces(of read: inout SessionImport.Snapshot, inProfile folder: URL) {
+        guard read.spacesUnnamed, let names = sidebar(inProfile: folder)?.spaceNames else { return }
+        read.spaceNames.merge(names) { mine, _ in mine }
+    }
+
     /// One profile's, the newest way Zen has kept them first.
     static func sidebar(inProfile folder: URL) -> ArcSidebar? {
         // Since window sync: the file, else its newest good copy.
@@ -179,7 +188,10 @@ enum Zen {
             var chain: [String] = []
             var at = tab["groupId"] as? String
             var live = false
-            while let id = at, let folder = folders[id], chain.count < 64, !chain.contains(id) {
+            // Split views are left out of the chain, so a loop of them never
+            // grows it: the folders seen are what stop the walk.
+            var seen: Set<String> = []
+            while let id = at, let folder = folders[id], seen.count < 64, seen.insert(id).inserted {
                 if folder.live { live = true }
                 if !folder.split { chain.append(id) }
                 at = folder.parent
@@ -190,7 +202,8 @@ enum Zen {
         return ArcSidebar(favorites: essentials, favoritesByProfile: ["Default": essentials],
                           spaces: order.compactMap { id in
                               spaces[id].map { var space = $0; space.pinned = tree.nodes(in: id); return space }
-                          })
+                          },
+                          spaceNames: spaces.mapValues(\.name))
     }
 
     private struct Folder {
@@ -410,7 +423,8 @@ enum Zen {
         return ArcSidebar(favorites: essentials, favoritesByProfile: ["Default": essentials],
                           spaces: order.compactMap { id in
                               spaces[id].map { var space = $0; space.pinned = tree.nodes(in: id); return space }
-                          })
+                          },
+                          spaceNames: spaces.mapValues(\.name))
     }
 }
 

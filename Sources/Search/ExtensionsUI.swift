@@ -133,6 +133,10 @@ struct ExtensionsPage: View {
                             Line(item.name, "In \(item.app)") {
                                 if extensions.installed.contains(where: { $0.id == item.id }) {
                                     Text("Added").font(.system(size: 12)).foregroundStyle(Palette.muted)
+                                } else if let twin = SafariApps.twin(of: item.name, id: item.id, among: extensions.installed) {
+                                    // The same extension, added another way: adding it again ran it twice.
+                                    Text(twin.fromStore ? "Added from the Chrome Web Store" : "Added already")
+                                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
                                 } else {
                                     Pill("Add") { SafariApps.add(item, to: extensions) }
                                 }
@@ -278,6 +282,9 @@ struct ExtensionsPage: View {
             if item.source != nil || !item.fromStore {
                 Button("Reload") { extensions.reload(item.id) }
             }
+            if item.fromStore, item.heldUpdate != nil {
+                Button("Review Update…") { extensions.reviewUpdate(item.id) }
+            }
             if let context {
                 Divider()
                 if (context.webExtension.manifest["incognito"] as? String) == "not_allowed" {
@@ -303,6 +310,7 @@ struct ExtensionsPage: View {
 
         private func detail(_ context: WKWebExtensionContext?) -> String {
             var parts = ["Version \(item.version)", item.fromStore ? "Chrome Web Store" : folder]
+            if let held = item.heldUpdate { parts.append("update \(held) waiting for your OK") }
             if item.enabled, context == nil, extensions.notStarted[item.id] == nil { parts.append("couldn't start") }
             if extensions.newTabPageID == item.id {
                 parts.append("shows in new tabs")

@@ -6,6 +6,17 @@ import XCTest
 /// again and again must leave the Settings row as it is.
 @MainActor
 final class ApplePasswordsRowTests: XCTestCase {
+    func testConnectedDetailNamesTheSettingWhenSuggestionsAreOff() throws {
+        let setting = try XCTUnwrap(SettingsIndex.item("passwords.fill")).title
+        let off = ApplePasswordsCard.connectedDetail(kept: true, fillsPasswords: false)
+        XCTAssertTrue(off.contains(setting))
+        XCTAssertTrue(off.hasPrefix("Until you disconnect or restart your Mac."))
+
+        let on = ApplePasswordsCard.connectedDetail(kept: false, fillsPasswords: true)
+        XCTAssertTrue(on.contains("Accounts show under sign-in boxes"))
+        XCTAssertTrue(on.hasPrefix("Until Search quits."))
+    }
+
     private func titles(of apple: ApplePasswords) -> (AnyCancellable, () -> [String]) {
         var seen: [String] = []
         let watch = Publishers.CombineLatest3(apple.$state, apple.$trouble, apple.$connecting).sink {
@@ -64,7 +75,7 @@ final class ApplePasswordsRowTests: XCTestCase {
         let program = folder.appendingPathComponent("helper")
         try "#!/bin/sh\nkill -9 $$\n".write(to: program, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
-        let apple = ApplePasswords(makeLink: { HelperLink(program: program) }, entitled: true)
+        let apple = ApplePasswords(makeLink: { HelperLink(program: program) }, connectingAfter: 60, goneAtOnce: 60, entitled: true)
         let (watch, seen) = titles(of: apple)
         await apple.connect()
         watch.cancel()
@@ -76,7 +87,6 @@ final class ApplePasswordsRowTests: XCTestCase {
 
 /// A helper macOS stops the instant it starts (a launch constraint): the
 /// first message still goes into the pipe, then its output closes.
-@MainActor
 private final class KilledHelper: AppleLink {
     var onMessage: (([String: Any]) -> Void)?
     var onEnd: (() -> Void)?
@@ -86,7 +96,6 @@ private final class KilledHelper: AppleLink {
 }
 
 /// A helper that runs but never answers.
-@MainActor
 private final class SlowHelper: AppleLink {
     var onMessage: (([String: Any]) -> Void)?
     var onEnd: (() -> Void)?

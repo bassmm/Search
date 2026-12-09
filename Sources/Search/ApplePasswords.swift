@@ -21,7 +21,13 @@ import Security
 // - Pairing is your doing: Connect… starts it, the helper shows its own
 //   six-digit code, you type it into Search. The key it yields lives in
 //   memory only and dies with the helper; next launch asks for a code again,
-//   as the extension does. Nothing about it is written anywhere.
+//   as the extension does. Nothing about it is written anywhere, unless
+//   Settings › Passwords › Stay connected after Search quits is on
+//   (#1515, AppleKeeper.swift): then a keeper holds the helper across
+//   Search's quits and updates, and the key waits in the keychain, where
+//   only Search reads it, so the next Search goes on with no code.
+//   Disconnect, the switch turned off, or the helper ending (a restart of
+//   the Mac, Passwords turned off) ends it and forgets the key.
 // - The key is good only with the helper process it was made with: a new
 //   helper never knows an old key (it shows a new code for every pairing,
 //   and Apple's extension pairs again whenever its helper restarts). So the
@@ -50,7 +56,7 @@ import Security
 protocol AppleLink: AnyObject {
     var onMessage: (([String: Any]) -> Void)? { get set }
     var onEnd: (() -> Void)? { get set }
-    func start() throws
+    func start() async throws
     func send(_ message: [String: Any]) throws
     func stop()
 }
@@ -121,7 +127,11 @@ enum AppleHelper {
 
 @MainActor
 final class ApplePasswords: ObservableObject {
-    static let shared = ApplePasswords(prefs: Shared.prefs)
+    static let shared = ApplePasswords(prefs: Shared.prefs, pairings: KeychainPairings.shared, findKept: {
+        guard #available(macOS 15.4, *) else { return nil }
+        let link = KeeperLink(launch: nil)
+        return (try? await link.start()) == nil ? nil : link
+    })
     /// Why the helper ended or a pairing was dropped (#1122): states,
     /// durations, command numbers. Never a key, a code, a name or a site.
     nonisolated static let log = Logger(subsystem: "com.officecommun.search", category: "ApplePasswords")
@@ -165,6 +175,28 @@ final class ApplePasswords: ObservableObject {
 
     private let makeLink: () throws -> AppleLink
     private var link: AppleLink?
+    /// Where a pairing is kept for the next Search, and how to find the
+    /// keeper still holding its helper (AppleKeeper.swift). Nil: a pairing
+    /// lasts as long as this Search.
+    private let pairings: PairingStore?
+    private let findKept: (() async -> KeptLink?)?
+    /// A kept pairing being picked up as Search starts; Connect waits for it.
+    private var resuming: Task<Void, Never>?
+    /// Whether a pairing outlives Search (Settings › Passwords › Stay
+    /// connected after Search quits); while it doesn't, no keeper is started.
+    private let keeps: () -> Bool
+    /// How long a keeper that turns the pick-up away without saying which
+    /// helper it holds is asked again: it takes one Search at a time, and
+    /// the last one may still be letting go as it quits.
+    private let pickUpRetryFor: TimeInterval
+    /// How long the keeper has to say which helper it holds (tests shorten it).
+    private let identifyWithin: TimeInterval
+    /// Counts disconnects asked for while a pick-up runs: a Connect waiting
+    /// on that pick-up is called off by one.
+    private var cancelledWhilePickingUp = 0
+    /// This pairing is kept for the next Search: it stays with the keeper
+    /// when Search quits.
+    @Published private(set) var kept = false
     /// The bench's stand-in for the helper, kept to be asked how often it
     /// was started (Bench `appleoffer`).
     var standIn: AppleLink?
@@ -183,6 +215,11 @@ final class ApplePasswords: ObservableObject {
     /// Whether this Mac's helper says it hands out verification codes.
     private var fillsCodes = false
     private let keepAliveEvery: TimeInterval
+    /// How long a start takes before the row says "Connecting…", and how soon
+    /// a helper must be gone to count as stopped as it started. A test over a
+    /// real process on a loaded Mac widens both.
+    private let connectingAfter: TimeInterval
+    private let goneAtOnce: TimeInterval
     private var keepAlive: Task<Void, Never>?
     /// For the log only: when the helper was started, the pairing made, the
     /// Mac last slept and woke, and which command is waiting on an answer.
@@ -204,10 +241,23 @@ final class ApplePasswords: ObservableObject {
     }
 
     init(makeLink: (() throws -> AppleLink)? = nil, prefs: Preferences? = nil,
+         pairings: PairingStore? = nil, findKept: (() async -> KeptLink?)? = nil,
+         keeps: (() -> Bool)? = nil, pickUpRetryFor: TimeInterval = 5, identifyWithin: TimeInterval = 10,
          keepAliveEvery: TimeInterval = ApplePasswords.keepAliveEvery,
+         connectingAfter: TimeInterval = 0.4, goneAtOnce: TimeInterval = 1,
          entitled: Bool = ApplePasswords.holdsBrowserEntitlement) {
         self.keepAliveEvery = keepAliveEvery
+        self.connectingAfter = connectingAfter
+        self.goneAtOnce = goneAtOnce
         self.entitled = entitled
+        self.pairings = pairings
+        self.findKept = findKept
+        self.pickUpRetryFor = pickUpRetryFor
+        self.identifyWithin = identifyWithin
+        // Only with Apple Passwords itself on: a keeper found with it off
+        // is let go at the next launch (pickUp).
+        let keeps = keeps ?? { prefs.map { $0.applePasswords && $0.appleStaysConnected } ?? false }
+        self.keeps = keeps
         self.makeLink = makeLink ?? {
             // A test run never runs Apple's helper: it would put its window
             // on the screen of whoever is working beside it, and ask their
@@ -217,15 +267,19 @@ final class ApplePasswords: ObservableObject {
             guard let program = AppleHelper.program() else {
                 throw Unavailable(errorDescription: "Apple's Passwords helper isn't on this Mac")
             }
-            return HelperLink(program: program)
+            return ApplePasswords.link(to: program, kept: keeps())
         }
         // Turned off: the helper is told goodbye and stopped, and the key
         // goes with it.
         prefs?.$applePasswords.dropFirst()
             .sink { [weak self] on in if !on { self?.disconnect(because: "turned off in Settings") } }
             .store(in: &bag)
+        // Published before it's set: read once it is.
+        prefs?.$appleStaysConnected.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.keepChanged() } }
+            .store(in: &bag)
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
-            .sink { [weak self] _ in MainActor.assumeIsolated { self?.disconnect(because: "Search quit") } }
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.quitting() } }
             .store(in: &bag)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.publisher(for: NSWorkspace.willSleepNotification)
@@ -241,6 +295,13 @@ final class ApplePasswords: ObservableObject {
     /// Runs the helper and starts a pairing: the helper puts its code on
     /// screen. Only ever from a click of yours.
     func connect() async {
+        // A kept pairing still being picked up wins: no second keeper, no code.
+        // Cancelled while it waited (the card's Cancel, Apple Passwords
+        // turned off): no helper is started, and no code shown with no card
+        // to type it into.
+        let asked = cancelledWhilePickingUp
+        if let resuming { await resuming.value }
+        guard cancelledWhilePickingUp == asked else { return }
         guard state == .idle, !refused else { return }
         heard = false
         let began = Date()
@@ -257,7 +318,7 @@ final class ApplePasswords: ObservableObject {
                     link.onMessage = { [weak self] in self?.received($0) }
                     link.onEnd = { [weak self] in self?.ended() }
                     self.link = link
-                    try link.start()
+                    try await link.start()
                     linkStarted = Date()
                 }
                 let hello = try await request(AppleMessages.hello(), timeout: 5)
@@ -277,7 +338,7 @@ final class ApplePasswords: ObservableObject {
             // Gone at once, before a word: macOS stopped it as it started
             // (a launch constraint violation, signal 9 after 0s).
             if case ApplePasswordsError.gone? = error as? ApplePasswordsError, !heard,
-               Date().timeIntervalSince(began) < 1, entitled {
+               Date().timeIntervalSince(began) < goneAtOnce, entitled {
                 Self.log.notice("The helper was stopped as it started: its launch constraint doesn't admit Search on this macOS")
                 refused = true
                 fail(Unavailable(errorDescription: "Apple's Passwords helper isn't available to Search on this version of macOS"), stop: true)
@@ -319,6 +380,7 @@ final class ApplePasswords: ObservableObject {
             key = proof.key
             self.numbers = nil
             state = .paired
+            keepForNextLaunch()
         } catch ApplePasswordsError.wrongCode {
             guard pairing == dropped else { return }
             // The helper is done with that code: a new pairing shows a new one.
@@ -335,6 +397,15 @@ final class ApplePasswords: ObservableObject {
     /// Back to nothing: the helper told goodbye and stopped, every secret
     /// dropped. Also when the switch goes off and when Search quits.
     func disconnect(because why: String = "asked in Search") {
+        // Nothing held yet while the last Search's pairing is being picked
+        // up: a pairing card cancelled meanwhile (it waits on the pick-up)
+        // has nothing to let go, and the pick-up decides about the kept
+        // pairing. Going on would forget it and end its keeper under it.
+        if link == nil, state == .idle, resuming != nil {
+            cancelledWhilePickingUp += 1
+            Self.log.notice("Disconnect while the kept pairing is being picked up: left to the pick-up (\(why, privacy: .public))")
+            return
+        }
         if link != nil || state != .idle {
             Self.log.notice("Disconnecting: \(why, privacy: .public), \(self.context, privacy: .public)")
         }
@@ -346,6 +417,164 @@ final class ApplePasswords: ObservableObject {
         }
         reset()
         state = .idle
+    }
+
+    /// The helper as Search's own child, ending with Search, as unless
+    /// chosen otherwise; or held by a keeper that can outlive Search
+    /// (AppleKeeper.swift), which runs the helper checked here.
+    @available(macOS 15.4, *)
+    static func link(to program: URL, kept: Bool) -> AppleLink {
+        kept ? KeeperLink(launch: KeeperLink.launcher()) : HelperLink(program: program)
+    }
+
+    /// Paired through the keeper: the pairing is kept for the next Search,
+    /// and the keeper told to outlive this one until it is let go. With no
+    /// keychain to keep it in, or the switch since turned off, the keeper
+    /// ends with Search, as a pairing always did.
+    private func keepForNextLaunch() {
+        guard let pairings, keeps(), let link = link as? KeptLink, !link.helperID.isEmpty,
+              let client, let key else { return }
+        let pairing = KeptPairing(helper: link.helperID, tid: client.tid, base64: client.base64,
+                                  secret: key.withUnsafeBytes { Data($0) }, fillsCodes: fillsCodes,
+                                  keeper: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
+        guard pairings.save(pairing) else { return }
+        link.keep(pairing.keeper)
+        kept = true
+    }
+
+    /// Stay connected switched while paired through a keeper: it hears at
+    /// once. Off, it ends with this Search and the pairing is forgotten; on
+    /// again, the pairing is kept again. A pairing made with the switch off
+    /// has no keeper: turned on then, it counts from the next Connect.
+    func keepChanged() {
+        guard state == .paired else { return }
+        guard let link = link as? KeptLink else {
+            if keeps() {
+                Self.log.notice("Stay connected turned on while paired through Search's own helper: this pairing ends with Search, the next Connect is kept")
+            }
+            return
+        }
+        if keeps() {
+            if !kept { keepForNextLaunch() }
+        } else if kept {
+            link.release()
+            pairings?.clear()
+            kept = false
+        }
+    }
+
+    /// Paired through Search's own helper with Stay connected on: the
+    /// pairing was made before the switch was, and a helper Search runs
+    /// itself can't be handed to a keeper, so this pairing still ends with
+    /// Search. Settings says so and offers to connect again (reconnect),
+    /// which pairs through a keeper, kept from then on.
+    var keptFromNextConnect: Bool {
+        state == .paired && !kept && keeps() && link != nil && !(link is KeptLink)
+    }
+
+    /// Connect again, through a keeper, once Stay connected is on: one more
+    /// code now, rather than an unexpected one at the next launch.
+    func reconnect() async {
+        guard keptFromNextConnect else { return }
+        disconnect(because: "connecting again to stay connected after Search quits")
+        await connect()
+    }
+
+    /// Whether the last Search's pairing is still being picked up (tests).
+    var pickingUp: Bool { resuming != nil }
+
+    /// Search starting: a pairing whose helper the keeper still holds is
+    /// picked up where the last Search left it, with no code. One whose
+    /// helper is gone (a restart, the helper ending) is forgotten.
+    func resume() async {
+        guard resuming == nil else { return }
+        let task = Task { await pickUp() }
+        resuming = task
+        await task.value
+        resuming = nil
+    }
+
+    private func pickUp() async {
+        guard state == .idle, link == nil, let pairings else { return }
+        var found = await findKept?()
+        // A keeper with no pairing kept for it (one whose Search crashed
+        // before it could say) has nothing to keep: it is let go, as it
+        // would otherwise wait with no time limit.
+        guard let saved = pairings.load() else {
+            found?.stop()
+            return
+        }
+        // Switched off since: the keeper still holding it is let go.
+        guard keeps() else {
+            found?.stop()
+            pairings.clear()
+            return
+        }
+        // Room for the keeper to check Search's signature on disk, slow
+        // right after an update.
+        var holds = await found?.identified(within: identifyWithin)
+        // A keeper there that closed without saying which helper it holds
+        // turned this Search away: it still had the last one, quitting a
+        // moment ago. Asked again for a while, rather than the pairing being
+        // forgotten and the keeper let go for a moment's overlap (reported by
+        // email, 8 Dec: "Not connected" right after a quit and relaunch).
+        let until = Date().addingTimeInterval(pickUpRetryFor)
+        while found != nil, holds == nil, Date() < until, state == .idle, link == nil, keeps() {
+            Self.log.notice("The keeper didn't say which helper it holds: asking again")
+            // Only this connection closed, never the keeper ended: one that
+            // timed out would otherwise hold it, and it takes one at a time.
+            found?.close()
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            found = await findKept?()
+            holds = await found?.identified(within: identifyWithin)
+        }
+        // Turned off or disconnected meanwhile: nothing to pick up. Turned
+        // off (a disconnect asked for during the pick-up leaves it here),
+        // the kept pairing is forgotten and its keeper let go.
+        guard state == .idle, link == nil, keeps(), pairings.load() == saved else {
+            found?.stop()
+            if !keeps() { pairings.clear() }
+            return
+        }
+        // The same helper, held by the keeper the pairing Search started:
+        // known by the secret it was given, as its program may be gone.
+        guard let found, holds == saved.helper, found.proves(saved.keeper) else {
+            Self.log.notice("The kept pairing's helper is gone, or its keeper can't show it is the one: Connect asks for a code")
+            found?.stop()
+            pairings.clear()
+            return
+        }
+        found.onMessage = { [weak self] in self?.received($0) }
+        found.onEnd = { [weak self] in self?.ended() }
+        link = found
+        linkStarted = Date()
+        heard = true
+        client = SRPClient(resuming: saved.tid, base64: saved.base64)
+        key = SymmetricKey(data: saved.secret)
+        fillsCodes = saved.fillsCodes
+        trouble = nil
+        Self.log.notice("Pairing picked up from the keeper, no code asked for")
+        state = .paired
+        found.keep(saved.keeper)
+        kept = true
+    }
+
+    /// Search quitting: a pairing kept for the next launch stays with the
+    /// keeper until it is let go; anything else is let go, as Disconnect
+    /// does. Holding nothing (a kept pairing not picked up yet),
+    /// nothing is forgotten either.
+    func quitting() {
+        guard link != nil || state != .idle else { return }
+        guard state == .paired, kept, keeps(), let link = link as? KeptLink else {
+            disconnect(because: "Search quit")
+            return
+        }
+        Self.log.notice("Search quit: the pairing stays with the keeper, \(self.context, privacy: .public)")
+        keepAlive?.cancel()
+        keepAlive = nil
+        link.onEnd = nil
+        link.detach()
+        self.link = nil
     }
 
     // MARK: - asking
@@ -485,6 +714,9 @@ final class ApplePasswords: ObservableObject {
     }
 
     private func reset() {
+        // The pairing is over, for the next Search too.
+        pairings?.clear()
+        kept = false
         dropped += 1
         let pending = waiters.values
         waiters = [:]
@@ -509,7 +741,7 @@ final class ApplePasswords: ObservableObject {
         if state == .starting {
             let mine = startingSince
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(connectingAfter * 1_000_000_000))
                 guard let self, self.startingSince == mine, self.state == .starting else { return }
                 self.connecting = true
             }
@@ -570,7 +802,7 @@ final class ApplePasswords: ObservableObject {
             disconnect(because: "a request failed (\(String(describing: error)))")
             trouble = "Apple Passwords was disconnected. Connect again to use it."
         default:
-            Self.log.info("A request failed, pairing kept: \(String(describing: error), privacy: .public), \(self.context, privacy: .public)")
+            Self.log.notice("A request failed, pairing kept: \(String(describing: error), privacy: .public), \(self.context, privacy: .public)")
         }
     }
 
@@ -617,6 +849,25 @@ final class ApplePasswords: ObservableObject {
         }
     }
 
+    /// Whether a verification code kept for `domain` goes to a page on
+    /// `host`: the host itself, or, `wide`, a host under it (udg.edu's code
+    /// on adas.udg.edu), as a passkey's relying party reaches its subdomains
+    /// (Passkeys.fits). Never a sibling host: company.okta.com's code is not
+    /// for evil.okta.com, though both are okta.com's. A code signs you in on
+    /// the spot, so it gets a narrower scope than an account's name does.
+    /// Never above a public suffix, nor for an address; without the suffix
+    /// list, the host alone.
+    nonisolated static func codeBelongs(_ domain: String, to host: String, wide: Bool = true,
+                                        isSuffix: ((String) -> Bool)? = Passkeys.publicSuffix.map { test in { test($0 as CFString) } })
+        -> Bool {
+        let site = bare(Vault.host(of: domain).isEmpty ? domain : Vault.host(of: domain))
+        let page = bare(host)
+        if !site.isEmpty, site == page { return true }
+        let address = page.contains(":") || page.allSatisfy { $0.isNumber || $0 == "." }
+        guard wide, !address, site.contains("."), page.hasSuffix("." + site), let isSuffix else { return false }
+        return !isSuffix(site)
+    }
+
     /// The accounts kept for the host itself first, then the site's others
     /// (admin.example.com's own before admin-qa's).
     nonisolated static func exactFirst(_ logins: [AppleLogin], to host: String, wide: Bool = true,
@@ -624,6 +875,25 @@ final class ApplePasswords: ObservableObject {
         let site = logins.filter { belongs($0.sites, to: host, wide: wide, registrable: registrable) }
         let own = site.filter { belongs($0.sites, to: host, wide: false, registrable: registrable) }
         return own + site.filter { !own.contains($0) }
+    }
+
+    /// The rows the list under the box gets from the helper's answer: the
+    /// site's accounts in exactFirst's order, less a name Search's own list
+    /// already has. Every one of them, however many: the list scrolls
+    /// (#1215), and a cap left the sixth account out of reach (#1525).
+    nonisolated static func offered(_ logins: [AppleLogin], to host: String, wide: Bool = true, besides mine: [Kept],
+                                    registrable: (String) -> String = Vault.registrable) -> [AppleLogin] {
+        exactFirst(logins, to: host, wide: wide, registrable: registrable)
+            .filter { theirs in !mine.contains { $0.user.caseInsensitiveCompare(theirs.user) == .orderedSame } }
+    }
+
+    /// The helper answered with accounts and none of them were offered
+    /// (#2071): said in the log, as counts only, with the keys its entries
+    /// carry. Never a name, a site or a title.
+    nonisolated static func noteNoneOffered(_ found: [AppleLogin], offered: Int, wide: Bool) {
+        guard !found.isEmpty, offered == 0 else { return }
+        let bare = found.filter { $0.sites.allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }.count
+        log.notice("Login names: the helper gave \(found.count, privacy: .public), none offered (\(bare, privacy: .public) with no site, wide \(wide, privacy: .public))")
     }
 
     nonisolated private static func bare(_ host: String) -> String {

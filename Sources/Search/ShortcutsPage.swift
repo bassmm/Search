@@ -21,11 +21,7 @@ struct ShortcutsPage: View {
         if Command.archive.contains(command.id), prefs.tabLife == .never { return false }
         if Command.capture.contains(command.id), !prefs.capturesPages { return false }
         if Command.styles.contains(command.id), !prefs.sitesStyles { return false }
-        let words = hunt.trimmingCharacters(in: .whitespaces)
-        guard !words.isEmpty else { return true }
-        let key = store.key(for: command.id)?.display ?? ""
-        return command.title.localizedCaseInsensitiveContains(words)
-            || key.localizedCaseInsensitiveContains(words.replacingOccurrences(of: " ", with: ""))
+        return command.found(by: hunt, key: store.key(for: command.id))
     }
 
     /// The keys that pick a tab by its place: not a menu command, and not
@@ -49,12 +45,44 @@ struct ShortcutsPage: View {
             : "The ninth is the last. With spaces on, they can switch spaces instead"
     }
 
+    func singleKeys(matching query: String) -> [ModernKeys.Binding] {
+        guard prefs.singleKeyNavigation else { return [] }
+        let available = ModernKeys.availableKeys(in: browser)
+        let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ModernKeys.bindings.filter { binding in
+            guard binding.keys.contains(where: { available.contains($0.lowercased()) }) else { return false }
+            return words.isEmpty || binding.title.localizedCaseInsensitiveContains(words)
+                || binding.keys.contains { $0.localizedCaseInsensitiveContains(words) }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Hunt(text: $hunt, prompt: "Search commands or keys", focus: $hunting)
+            let singleKeys = singleKeys(matching: hunt)
+            if !singleKeys.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Caption("Added single-key shortcuts")
+                    let tabKey = store.key(for: "file.newTab")?.display ?? "None"
+                    let windowKey = store.key(for: "file.newWindow")?.display ?? "None"
+                    Text("Press Space or / to search in a new tab. New Tab (\(tabKey)) and New Window (\(windowKey)) are menu shortcuts.")
+                        .font(.callout)
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Card {
+                        ForEach(Array(singleKeys.enumerated()), id: \.element.keys) { index, binding in
+                            if index > 0 { Rule() }
+                            Line(binding.title) {
+                                FixedKey(text: binding.keys.joined(separator: " or "))
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
             let found = Command.all.filter(shown)
             let numbers = numbersShown
-            if found.isEmpty, !numbers { Nothing("No command called that, or on that key") }
+            if found.isEmpty, !numbers, singleKeys.isEmpty { Nothing("No command called that, or on that key") }
             ForEach(Command.Section.allCases, id: \.self) { section in
                 let commands = found.filter { $0.section == section }
                 let numbered = section == .tabs && numbers
@@ -78,6 +106,7 @@ struct ShortcutsPage: View {
                             if !commands.isEmpty { Rule() }
                             Line("Tab 1 to 9", numbersNote) {
                                 FixedKey(text: KeyCombo.tabNumbers)
+                                    .help("Set in Settings › Spaces & Pins")
                             }
                         }
                     }
@@ -143,7 +172,6 @@ private struct FixedKey: View {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .strokeBorder(Palette.hairline, lineWidth: 1)
             )
-            .help("Set in Settings › Spaces & Pins")
     }
 }
 
@@ -237,6 +265,13 @@ private struct KeyBox: View {
         store.assign(combo, to: id)
         stop()
         if let other { browser.announce("\(combo.display) moved from \(other.title)") }
+        // A key macOS keeps for itself, as Spotlight's ⌘Space, reaches
+        // Search only while macOS lets go of it (#1956): said, not refused.
+        if HotKey.usedByMacOS(code: event.keyCode, modifiers: HotKey.modifiers(of: combo)) {
+            browser.announce("macOS uses \(combo.display) too: change it in System Settings › Keyboard › Keyboard Shortcuts")
+        } else if combo == KeyCombo("space") {
+            browser.announce("⌘Space is yours while Spotlight doesn’t use it")
+        }
     }
 
     /// Why that key won't do, for a moment, still listening.
