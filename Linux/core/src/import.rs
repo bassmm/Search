@@ -63,14 +63,20 @@ pub fn chromium_sources() -> Vec<Source> {
     .collect()
 }
 
-/// Firefox and its Gecko kin.
+/// Firefox and its Gecko kin. Current Firefox keeps its
+/// profiles under the XDG config directory; older builds used
+/// ~/.mozilla/firefox. Both are offered.
 pub fn mozilla_sources() -> Vec<Source> {
-    vec![Source {
+    let source = |root: PathBuf| Source {
         name: "Firefox",
         kind: Kind::Mozilla,
-        root: home().join(".mozilla").join("firefox"),
+        root,
         app_names: &["firefox"],
-    }]
+    };
+    vec![
+        source(home().join(".mozilla").join("firefox")),
+        source(home().join(".config").join("mozilla").join("firefox")),
+    ]
 }
 
 /// Every profile folder of a source: a folder holding any of the
@@ -567,6 +573,11 @@ pub enum MozillaTrouble {
 pub fn mozilla_logins(profile: &Path) -> Result<(Vec<Login>, Vec<String>), MozillaTrouble> {
     let key4_copy = snapshot(&profile.join("key4.db")).ok_or(MozillaTrouble::Unreadable)?;
     let master = mozilla_master_key(&key4_copy)?;
+    // Newer Firefox keeps logins in logins.db (loginsL), each
+    // row's secrets JWE-wrapped under the same key4 key.
+    if profile.join("logins.db").exists() {
+        return mozilla_logins_db(profile, &master);
+    }
     let text = std::fs::read_to_string(profile.join("logins.json"))
         .map_err(|_| MozillaTrouble::Unreadable)?;
     let doc: serde_json::Value =
@@ -687,6 +698,114 @@ fn mozilla_decrypt_login(b64: &str, master: &[u8]) -> Option<String> {
         des_cbc_decrypt(ct, &master[..24.min(master.len())], iv)
     }?;
     String::from_utf8(plain).ok()
+}
+
+fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    let translated: String = text
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .collect();
+    base64_decode(&translated)
+}
+
+/// One JWE compact blob (alg "dir", enc A256GCM) opened with the
+/// direct key: header.encrypted-key.iv.ciphertext.tag. The
+/// header segment is the additional authenticated data, as JOSE
+/// prescribes; a blob that refuses it is tried without.
+fn jwe_a256gcm_decrypt(compact: &str, key: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let parts: Vec<&str> = compact.split('.').collect();
+    if parts.len() != 5 || key.len() != 32 {
+        return None;
+    }
+    let header = b64url_decode(parts[0])?;
+    let header: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    if header.get("enc").and_then(|v| v.as_str()) != Some("A256GCM") {
+        return None;
+    }
+    let iv = b64url_decode(parts[2])?;
+    let mut payload = b64url_decode(parts[3])?;
+    payload.extend_from_slice(&b64url_decode(parts[4])?);
+    let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(key) else {
+        return None;
+    };
+    if let Ok(plain) = cipher.decrypt(
+        aes_gcm::Nonce::from_slice(&iv),
+        Payload {
+            msg: &payload,
+            aad: parts[0].as_bytes(),
+        },
+    ) {
+        return Some(plain);
+    }
+    cipher
+        .decrypt(aes_gcm::Nonce::from_slice(&iv), payload.as_slice())
+        .ok()
+}
+
+/// Logins from a logins.db copy: each row's secFields JWE opened
+/// with the key4 master key, its JSON carrying the credentials.
+fn mozilla_logins_db(
+    profile: &Path,
+    master: &[u8],
+) -> Result<(Vec<Login>, Vec<String>), MozillaTrouble> {
+    let Some(copy) = snapshot(&profile.join("logins.db")) else {
+        return Err(MozillaTrouble::Unreadable);
+    };
+    let Some(db) = open_readonly(&copy) else {
+        return Err(MozillaTrouble::Unreadable);
+    };
+    let query = "SELECT origin, secFields FROM loginsL WHERE is_deleted = 0";
+    let Ok(mut stmt) = db.prepare(query) else {
+        return Err(MozillaTrouble::Unreadable);
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0).unwrap_or_default(),
+            row.get::<_, String>(1).unwrap_or_default(),
+        ))
+    }) else {
+        return Err(MozillaTrouble::Unreadable);
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (origin, sec_fields) in rows.flatten() {
+        let Some(host) = crate::prefs::host_of(&origin) else {
+            continue;
+        };
+        let Some(plain) = jwe_a256gcm_decrypt(&sec_fields, master) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+            continue;
+        };
+        let user = doc
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let password = doc
+            .get("password")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if password.is_empty() {
+            continue;
+        }
+        let login = Login {
+            host: bare(host),
+            user,
+            password,
+        };
+        if seen.insert(format!("{}\n{}", login.host, login.user)) {
+            out.push(login);
+        }
+    }
+    Ok((out, Vec::new()))
 }
 
 /// One key4.db entry unwrapped with the (empty) primary password:
