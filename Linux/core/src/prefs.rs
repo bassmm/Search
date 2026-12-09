@@ -91,6 +91,11 @@ pub struct Prefs {
     /// folder of its own overrides this for its downloads.
     #[serde(default)]
     pub downloads_dir: String,
+    /// Site shortcuts: a word typed before a search sends the
+    /// words to that site instead of the default engine
+    /// (Settings › General on the Mac and here).
+    #[serde(default)]
+    pub keywords: Vec<crate::keyword::Keyword>,
 }
 
 fn default_pace() -> String {
@@ -124,6 +129,7 @@ impl Default for Prefs {
             sleep_pace: default_pace(),
             spaces_on: false,
             downloads_dir: String::new(),
+            keywords: Vec::new(),
         }
     }
 }
@@ -318,6 +324,7 @@ mod tests {
         assert!(prefs.blocker_enabled);
         assert!(prefs.blocker_paused.is_empty());
         assert!(!prefs.bookmarks_bar);
+        assert!(prefs.keywords.is_empty());
         assert_eq!(prefs.search_template(), "https://www.google.com/search?q=%s");
     }
 
@@ -345,6 +352,11 @@ mod tests {
             sleep_pace: "sooner".into(),
             spaces_on: true,
             downloads_dir: "/home/bassam/Downloads".into(),
+            keywords: vec![crate::keyword::Keyword {
+                id: "kw-yt".into(),
+                keyword: "yt".into(),
+                template: "https://www.youtube.com/results?search_query=%s".into(),
+            }],
         };
         prefs.save(&path);
         assert_eq!(Prefs::load(&path), prefs);

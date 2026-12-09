@@ -15,20 +15,44 @@ pub fn normalize(input: &str) -> String {
 /// Normalize with the chosen search engine's template. The template
 /// carries `%s` where the words go, as in `Engine.swift`.
 pub fn normalize_with_engine(input: &str, template: &str) -> String {
-    let search = |text: &str| -> String {
-        if template.contains("%s") {
-            template.replace("%s", &percent_encode_query(text))
-        } else {
-            SEARCH_TEMPLATE.replace("%s", &percent_encode_query(text))
-        }
-    };
     let text = input.trim();
-    if text.is_empty() {
-        return search("");
+    host_form(text).unwrap_or_else(|| search_with(text, template))
+}
+
+/// Normalize as the Mac resolves an address (`Browser.destination`):
+/// a place first, then a site shortcut (`yt cats`), then the
+/// default engine's search.
+pub fn normalize_with_keywords(
+    input: &str,
+    template: &str,
+    keywords: &[crate::keyword::Keyword],
+) -> String {
+    let text = input.trim();
+    if let Some(url) = host_form(text) {
+        return url;
     }
+    if let Some((keyword, rest)) = crate::keyword::find_match(text, keywords) {
+        if let Some(url) = crate::engine::url_for(&rest, &keyword.template) {
+            return url;
+        }
+    }
+    search_with(text, template)
+}
+
+fn search_with(text: &str, template: &str) -> String {
+    if template.contains("%s") {
+        template.replace("%s", &percent_encode_query(text))
+    } else {
+        SEARCH_TEMPLATE.replace("%s", &percent_encode_query(text))
+    }
+}
+
+/// The address `text` already is: a scheme carrying a place, or
+/// a bare host. `None` when the words are a search instead.
+fn host_form(text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")) {
         if !rest.is_empty() && !rest.starts_with(' ') {
-            return text.to_string();
+            return Some(text.to_string());
         }
     }
     let has_space = text.chars().any(char::is_whitespace);
@@ -43,9 +67,9 @@ pub fn normalize_with_engine(input: &str, template: &str) -> String {
                 .is_some_and(|h| h.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.len() <= 3))
             && host.contains('.');
         let scheme = if local { "http://" } else { "https://" };
-        return format!("{scheme}{text}");
+        return Some(format!("{scheme}{text}"));
     }
-    search(text)
+    None
 }
 
 fn percent_encode_query(text: &str) -> String {
@@ -91,6 +115,33 @@ mod tests {
             "https://duckduckgo.com/?q=swift+webkit+linux"
         );
         assert_eq!(normalize("a & b"), "https://duckduckgo.com/?q=a+%26+b");
+    }
+
+    #[test]
+    fn a_keyword_sends_its_words_to_its_site() {
+        let keywords = vec![crate::keyword::Keyword {
+            id: "1".into(),
+            keyword: "yt".into(),
+            template: "https://www.youtube.com/results?search_query=%s".into(),
+        }];
+        assert_eq!(
+            normalize_with_keywords("yt cats and dogs", SEARCH_TEMPLATE, &keywords),
+            "https://www.youtube.com/results?search_query=cats%20and%20dogs"
+        );
+        // A place still wins over a shortcut, and words with no
+        // shortcut still search.
+        assert_eq!(
+            normalize_with_keywords("example.com", SEARCH_TEMPLATE, &keywords),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_with_keywords("cats and dogs", SEARCH_TEMPLATE, &keywords),
+            "https://duckduckgo.com/?q=cats+and+dogs"
+        );
+        assert_eq!(
+            normalize_with_keywords("yt", SEARCH_TEMPLATE, &keywords),
+            "https://duckduckgo.com/?q=yt"
+        );
     }
 
     #[test]

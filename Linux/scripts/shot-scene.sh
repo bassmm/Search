@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.." || exit 1
 SCHEME="${1:-light}"
 OUT="${2:-shot-scene.png}"
 DATA_DIR="$(mktemp -d /tmp/search-scene.XXXXXX)"
-printf '{"spaces_on":true}' >"$DATA_DIR/prefs.json"
+printf '{"spaces_on":true,"keywords":[{"id":"kw-yt","keyword":"yt","template":"https://www.youtube.com/results?search_query=%%s"}]}' >"$DATA_DIR/prefs.json"
 cat >"$DATA_DIR/session.json" <<'JSON'
 {"tabs":[
  {"url":"https://en.wikipedia.org/wiki/Grid_(graphic_design)","title":"Grid (graphic design) - Wikipedia","space":"00000000-0000-0000-0000-000000000001"},
@@ -38,10 +38,24 @@ if [ -n "${SEARCH_LINUX_CLICK_SPACE:-}" ]; then
   env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove 115 761 click 1
   sleep 1
 fi
+if [ -n "${SEARCH_LINUX_CLICK_SETTINGS:-}" ]; then
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove 21 761 click 1
+  sleep 1
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove 62 696 click 1
+  sleep 3
+fi
 if [ -n "${SEARCH_LINUX_CLICK_XY:-}" ]; then
   # shellcheck disable=SC2086
   env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove $SEARCH_LINUX_CLICK_XY click 1
   sleep 2
+fi
+if [ -n "${SEARCH_LINUX_TYPE:-}" ]; then
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool key ctrl+l
+  sleep 1
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool type --delay 40 "$SEARCH_LINUX_TYPE"
+  sleep 1
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool key Return
+  sleep 8
 fi
 env -u WAYLAND_DISPLAY DISPLAY=:99 import -window root "$OUT"
 kill $APP_PID 2>/dev/null || true

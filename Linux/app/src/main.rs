@@ -3553,6 +3553,142 @@ fn settings_toggle_row(
     });
 }
 
+const KEYWORD_HINT: &str =
+    "A word before your search sends it to that site: \"yt cats\"";
+
+fn keyword_detail_for(
+    word: &str,
+    template: &str,
+    among: &[search_core::keyword::Keyword],
+) -> String {
+    if word.trim().is_empty() && template.trim().is_empty() {
+        return "Type a word, like yt, then the site's search address with %s where the words you type go"
+            .to_string();
+    }
+    if let Some(problem) = search_core::keyword::problem(word, template, among) {
+        return problem;
+    }
+    let probe = search_core::keyword::Keyword::new(
+        word.trim(),
+        &search_core::keyword::address(template),
+    );
+    format!("{} will search {}", word.trim(), probe.name())
+}
+
+fn keyword_detail_update(
+    state: &Shared,
+    draft: &Option<String>,
+    word_entry: &Entry,
+    address_entry: &Entry,
+    detail: &Label,
+) {
+    let word = word_entry.text();
+    let addr = address_entry.text();
+    if draft.is_none() && word.trim().is_empty() && addr.trim().is_empty() {
+        detail.set_text(KEYWORD_HINT);
+        return;
+    }
+    let among: Vec<search_core::keyword::Keyword> = state
+        .prefs
+        .lock()
+        .unwrap()
+        .keywords
+        .iter()
+        .filter(|k| Some(&k.id) != draft.as_ref())
+        .cloned()
+        .collect();
+    detail.set_text(&keyword_detail_for(&word, &addr, &among));
+}
+
+fn refresh_keyword_list(
+    state: &Shared,
+    list: &GtkBox,
+    word_entry: &Entry,
+    address_entry: &Entry,
+    detail: &Label,
+    save_button: &Button,
+    cancel_button: &Button,
+    draft: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    refresh: &std::rc::Rc<dyn Fn()>,
+) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    let keywords = state.prefs.lock().unwrap().keywords.clone();
+    for keyword in &keywords {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let edit_button = Button::new();
+        edit_button.add_css_class("search-door");
+        edit_button.set_hexpand(true);
+        let inner = GtkBox::new(Orientation::Horizontal, 8);
+        inner.set_halign(gtk4::Align::Start);
+        let word_label = Label::new(Some(&keyword.keyword));
+        word_label.set_size_request(64, -1);
+        word_label.set_xalign(0.0);
+        inner.append(&word_label);
+        let arrow = Label::new(Some("\u{2192}"));
+        arrow.add_css_class("search-settings-caption");
+        inner.append(&arrow);
+        let template_label = Label::new(Some(&keyword.template));
+        template_label.set_hexpand(true);
+        template_label.set_xalign(0.0);
+        template_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        inner.append(&template_label);
+        edit_button.set_child(Some(&inner));
+        row.append(&edit_button);
+        let delete_button = Button::from_icon_name("window-close-symbolic");
+        delete_button.add_css_class("search-door");
+        delete_button.set_tooltip_text(Some("Remove shortcut"));
+        row.append(&delete_button);
+        list.append(&row);
+        {
+            let draft = draft.clone();
+            let word_entry = word_entry.clone();
+            let address_entry = address_entry.clone();
+            let save_button = save_button.clone();
+            let cancel_button = cancel_button.clone();
+            let id = keyword.id.clone();
+            let word_text = keyword.keyword.clone();
+            let template_text = keyword.template.clone();
+            edit_button.connect_clicked(move |_| {
+                *draft.borrow_mut() = Some(id.clone());
+                word_entry.set_text(&word_text);
+                address_entry.set_text(&template_text);
+                save_button.set_label("Save");
+                cancel_button.set_visible(true);
+            });
+        }
+        {
+            let state = state.clone();
+            let draft = draft.clone();
+            let word_entry = word_entry.clone();
+            let address_entry = address_entry.clone();
+            let detail = detail.clone();
+            let save_button = save_button.clone();
+            let cancel_button = cancel_button.clone();
+            let refresh = refresh.clone();
+            let id = keyword.id.clone();
+            delete_button.connect_clicked(move |_| {
+                {
+                    let mut prefs = state.prefs.lock().unwrap();
+                    prefs.keywords.retain(|k| k.id != id);
+                    prefs.save(&state.prefs_path);
+                }
+                let was_draft = draft.borrow().as_deref() == Some(id.as_str());
+                if was_draft {
+                    *draft.borrow_mut() = None;
+                    word_entry.set_text("");
+                    address_entry.set_text("");
+                    save_button.set_label("Add");
+                    cancel_button.set_visible(false);
+                    detail.set_text(KEYWORD_HINT);
+                }
+                refresh();
+            });
+        }
+    }
+}
+
 fn settings_page(title: &str, caption: &str) -> GtkBox {
     let page = GtkBox::new(Orientation::Vertical, 12);
     page.add_css_class("search-settings-page");
@@ -3776,6 +3912,170 @@ fn open_settings(state: &Shared) {
             pace_note.set_text(detail);
         });
     }
+    // Site shortcuts: a word before the words sends them to
+    // that site instead of the default engine.
+    let keywords_caption = Label::new(Some("Site shortcuts"));
+    keywords_caption.add_css_class("search-settings-caption");
+    keywords_caption.set_xalign(0.0);
+    keywords_caption.set_margin_top(10);
+    card.append(&keywords_caption);
+    let keyword_detail = Label::new(Some(KEYWORD_HINT));
+    keyword_detail.add_css_class("search-settings-caption");
+    keyword_detail.set_xalign(0.0);
+    keyword_detail.set_wrap(true);
+    card.append(&keyword_detail);
+    let keyword_list = GtkBox::new(Orientation::Vertical, 2);
+    keyword_list.set_margin_top(4);
+    card.append(&keyword_list);
+    let keyword_word = Entry::new();
+    keyword_word.add_css_class("search-entry");
+    keyword_word.set_size_request(70, -1);
+    keyword_word.set_placeholder_text(Some("word"));
+    let keyword_arrow = Label::new(Some("\u{2192}"));
+    keyword_arrow.add_css_class("search-settings-caption");
+    let keyword_address = Entry::new();
+    keyword_address.add_css_class("search-entry");
+    keyword_address.set_hexpand(true);
+    keyword_address.set_placeholder_text(Some("address"));
+    let keyword_save = Button::with_label("Add");
+    keyword_save.add_css_class("search-door");
+    let keyword_cancel = Button::with_label("Cancel");
+    keyword_cancel.add_css_class("search-door");
+    keyword_cancel.set_visible(false);
+    let keyword_editor = GtkBox::new(Orientation::Horizontal, 8);
+    keyword_editor.set_margin_top(4);
+    keyword_editor.append(&keyword_word);
+    keyword_editor.append(&keyword_arrow);
+    keyword_editor.append(&keyword_address);
+    keyword_editor.append(&keyword_save);
+    keyword_editor.append(&keyword_cancel);
+    card.append(&keyword_editor);
+    let keyword_draft: std::rc::Rc<std::cell::RefCell<Option<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let refresh_cell: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let refresh_keywords: std::rc::Rc<dyn Fn()> = {
+        let cell = refresh_cell.clone();
+        std::rc::Rc::new(move || {
+            let inner = cell.borrow().clone().expect("keyword refresh ready");
+            inner();
+        })
+    };
+    {
+        let state = state.clone();
+        let keyword_list = keyword_list.clone();
+        let keyword_word = keyword_word.clone();
+        let keyword_address = keyword_address.clone();
+        let keyword_detail = keyword_detail.clone();
+        let keyword_save = keyword_save.clone();
+        let keyword_cancel = keyword_cancel.clone();
+        let keyword_draft = keyword_draft.clone();
+        let refresh = refresh_keywords.clone();
+        let inner: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+            refresh_keyword_list(
+                &state,
+                &keyword_list,
+                &keyword_word,
+                &keyword_address,
+                &keyword_detail,
+                &keyword_save,
+                &keyword_cancel,
+                &keyword_draft,
+                &refresh,
+            );
+        });
+        *refresh_cell.borrow_mut() = Some(inner);
+    }
+    {
+        let state = state.clone();
+        let draft = keyword_draft.clone();
+        let word_entry = keyword_word.clone();
+        let address_entry = keyword_address.clone();
+        let detail = keyword_detail.clone();
+        keyword_word.connect_changed(move |_| {
+            let draft_now = draft.borrow().clone();
+            keyword_detail_update(&state, &draft_now, &word_entry, &address_entry, &detail);
+        });
+    }
+    {
+        let state = state.clone();
+        let draft = keyword_draft.clone();
+        let word_entry = keyword_word.clone();
+        let address_entry = keyword_address.clone();
+        let detail = keyword_detail.clone();
+        keyword_address.connect_changed(move |_| {
+            let draft_now = draft.borrow().clone();
+            keyword_detail_update(&state, &draft_now, &word_entry, &address_entry, &detail);
+        });
+    }
+    {
+        let state = state.clone();
+        let draft = keyword_draft.clone();
+        let word_entry = keyword_word.clone();
+        let address_entry = keyword_address.clone();
+        let detail = keyword_detail.clone();
+        let save_button = keyword_save.clone();
+        let cancel_button = keyword_cancel.clone();
+        let refresh = refresh_keywords.clone();
+        keyword_save.connect_clicked(move |_| {
+            let word = word_entry.text();
+            let addr = address_entry.text();
+            let draft_id = draft.borrow().clone();
+            let among: Vec<search_core::keyword::Keyword> = state
+                .prefs
+                .lock()
+                .unwrap()
+                .keywords
+                .iter()
+                .filter(|k| Some(&k.id) != draft_id.as_ref())
+                .cloned()
+                .collect();
+            if let Some(problem) = search_core::keyword::problem(&word, &addr, &among) {
+                detail.set_text(&problem);
+                return;
+            }
+            let saved = search_core::keyword::Keyword {
+                id: draft_id
+                    .clone()
+                    .unwrap_or_else(|| search_core::keyword::Keyword::new("", "").id),
+                keyword: word.trim().to_string(),
+                template: search_core::keyword::address(&addr),
+            };
+            {
+                let mut prefs = state.prefs.lock().unwrap();
+                if let Some(pos) = prefs.keywords.iter().position(|k| k.id == saved.id) {
+                    prefs.keywords[pos] = saved;
+                } else {
+                    prefs.keywords.push(saved);
+                }
+                prefs.save(&state.prefs_path);
+            }
+            *draft.borrow_mut() = None;
+            word_entry.set_text("");
+            address_entry.set_text("");
+            save_button.set_label("Add");
+            cancel_button.set_visible(false);
+            detail.set_text(KEYWORD_HINT);
+            refresh();
+        });
+    }
+    {
+        let draft = keyword_draft.clone();
+        let word_entry = keyword_word.clone();
+        let address_entry = keyword_address.clone();
+        let detail = keyword_detail.clone();
+        let save_button = keyword_save.clone();
+        let cancel_button = keyword_cancel.clone();
+        keyword_cancel.connect_clicked(move |_| {
+            *draft.borrow_mut() = None;
+            word_entry.set_text("");
+            address_entry.set_text("");
+            save_button.set_label("Add");
+            cancel_button.set_visible(false);
+            detail.set_text(KEYWORD_HINT);
+        });
+    }
+    refresh_keywords();
     let spaces_row = GtkBox::new(Orientation::Horizontal, 8);
     spaces_row.set_margin_top(4);
     let spaces_label = Label::new(Some("Spaces"));
@@ -5628,9 +5928,15 @@ fn paste_and_go_tab(state: &Shared, tab_id: &str) {
     let tab_paste = tab_id.to_string();
     gtk4::glib::MainContext::default().spawn_local(async move {
         if let Ok(Some(text)) = clipboard.read_text_future().await {
-            let template = state_paste.prefs.lock().unwrap().search_template();
-            let target =
-                search_core::address::normalize_with_engine(text.trim(), &template);
+            let (template, keywords) = {
+                let prefs = state_paste.prefs.lock().unwrap();
+                (prefs.search_template(), prefs.keywords.clone())
+            };
+            let target = search_core::address::normalize_with_keywords(
+                text.trim(),
+                &template,
+                &keywords,
+            );
             if let Some(web) = tab_web(&state_paste, &tab_paste) {
                 web.load_uri(&target);
             }
@@ -7578,8 +7884,12 @@ fn build_ui(app: &Application) {
     {
         let state = state.clone();
         entry.connect_activate(move |entry| {
-            let template = state.prefs.lock().unwrap().search_template();
-            let target = search_core::address::normalize_with_engine(&entry.text(), &template);
+            let (template, keywords) = {
+                let prefs = state.prefs.lock().unwrap();
+                (prefs.search_template(), prefs.keywords.clone())
+            };
+            let target =
+                search_core::address::normalize_with_keywords(&entry.text(), &template, &keywords);
             if let Some(web) = current_web(&state) {
                 web.load_uri(&target);
             }

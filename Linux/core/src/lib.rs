@@ -16,6 +16,7 @@ pub mod curtain;
 pub mod dusk;
 pub mod history;
 pub mod import;
+pub mod keyword;
 pub mod kept;
 pub mod passwords;
 pub mod paths;
