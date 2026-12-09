@@ -571,13 +571,20 @@ pub enum MozillaTrouble {
 /// unwrapped, each login field decrypted. Hosts the browser was
 /// told never to ask about come back in the second element.
 pub fn mozilla_logins(profile: &Path) -> Result<(Vec<Login>, Vec<String>), MozillaTrouble> {
-    let key4_copy = snapshot(&profile.join("key4.db")).ok_or(MozillaTrouble::Unreadable)?;
-    let master = mozilla_master_key(&key4_copy)?;
     // Newer Firefox keeps logins in logins.db (loginsL), each
-    // row's secrets JWE-wrapped under the same key4 key.
+    // row's secrets JWE-wrapped under the same key4 key. A
+    // profile with no saved logins may have no SDR key yet;
+    // that is an empty result, not a failure.
     if profile.join("logins.db").exists() {
+        if mozilla_logins_db_rows(profile) == Some(0) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let key4_copy = snapshot(&profile.join("key4.db")).ok_or(MozillaTrouble::Unreadable)?;
+        let master = mozilla_master_key(&key4_copy)?;
         return mozilla_logins_db(profile, &master);
     }
+    let key4_copy = snapshot(&profile.join("key4.db")).ok_or(MozillaTrouble::Unreadable)?;
+    let master = mozilla_master_key(&key4_copy)?;
     let text = std::fs::read_to_string(profile.join("logins.json"))
         .map_err(|_| MozillaTrouble::Unreadable)?;
     let doc: serde_json::Value =
@@ -664,12 +671,26 @@ fn mozilla_master_key(key4_copy: &Path) -> Result<Vec<u8>, MozillaTrouble> {
     let Ok(rows) = rows else {
         return Err(MozillaTrouble::Unreadable);
     };
+    // The classic SDR row is found by its key id; current NSS
+    // builds store it under another id, so any row whose value
+    // unwraps to a 32-byte key will do.
+    let mut fallback: Option<Vec<u8>> = None;
     for (a11, a102) in rows.flatten() {
-        if a102 == wanted && !a11.is_empty() {
+        if a11.is_empty() {
+            continue;
+        }
+        if a102 == wanted {
             return nss_unwrap(&a11, &global_salt, b"").ok_or(MozillaTrouble::Unreadable);
         }
+        if fallback.is_none() {
+            if let Some(key) = nss_unwrap(&a11, &global_salt, b"") {
+                if key.len() == 32 {
+                    fallback = Some(key);
+                }
+            }
+        }
     }
-    Err(MozillaTrouble::Unreadable)
+    fallback.ok_or(MozillaTrouble::Unreadable)
 }
 
 fn mozilla_decrypt_login(b64: &str, master: &[u8]) -> Option<String> {
@@ -747,6 +768,20 @@ fn jwe_a256gcm_decrypt(compact: &str, key: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// How many live rows a logins.db holds, when it can be read.
+fn mozilla_logins_db_rows(profile: &Path) -> Option<usize> {
+    let copy = snapshot(&profile.join("logins.db"))?;
+    let db = open_readonly(&copy)?;
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM loginsL WHERE is_deleted = 0",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    usize::try_from(count).ok()
+}
+
 /// Logins from a logins.db copy: each row's secFields JWE opened
 /// with the key4 master key, its JSON carrying the credentials.
 fn mozilla_logins_db(
@@ -784,12 +819,14 @@ fn mozilla_logins_db(
             continue;
         };
         let user = doc
-            .get("username")
+            .get("u")
+            .or_else(|| doc.get("username"))
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
         let password = doc
-            .get("password")
+            .get("p")
+            .or_else(|| doc.get("password"))
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
@@ -848,15 +885,29 @@ fn nss_unwrap(blob: &[u8], global_salt: &[u8], password: &[u8]) -> Option<Vec<u8
         if enc.len() != 2 {
             return None;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(global_salt);
-        hasher.update(password);
-        let ck = hasher.finalize();
-        let mut key = vec![0u8; 32];
-        let _ = pbkdf2::pbkdf2::<Hmac<Sha256>>(&ck, entry_salt, rounds as u32, &mut key);
+        // NSS's passwordToKey hashes salt+password with SHA1
+        // (SHA384 when the salt is that long) before PBKDF2;
+        // older derivations used SHA256. Try the current one
+        // first, then the older.
+        let mut joined = global_salt.to_vec();
+        joined.extend_from_slice(password);
+        let mut candidates: Vec<Vec<u8>> = Vec::new();
+        if global_salt.len() == 48 {
+            candidates.push(sha2::Sha384::digest(&joined).to_vec());
+        } else {
+            candidates.push(Sha1::digest(&joined).to_vec());
+        }
+        candidates.push(Sha256::digest(&joined).to_vec());
         let mut iv = vec![0x04, 0x0e];
         iv.extend_from_slice(&enc[1].1);
-        aes_cbc_decrypt(ciphertext, &key, &iv)
+        for ck in &candidates {
+            let mut key = vec![0u8; 32];
+            let _ = pbkdf2::pbkdf2::<Hmac<Sha256>>(ck, entry_salt, rounds as u32, &mut key);
+            if let Some(plain) = aes_cbc_decrypt(ciphertext, &key, &iv) {
+                return Some(plain);
+            }
+        }
+        None
     } else if algo_oid == "1.2.840.113549.1.12.5.1.3" {
         let params = items(&algo[1].1);
         let entry_salt = params.first().map(|p| p.1.clone())?;
@@ -1209,6 +1260,47 @@ mod tests {
             chromium_unwrap(&blob, &linux_basic_key("wrong")).as_deref(),
             Some("wonderland42")
         );
+    }
+
+    #[test]
+    fn nss_current_derivation_unwraps_a_real_password_check() {
+        // Bytes a current Firefox wrote: global salt, then the
+        // PBES2 password-check entry under the empty password.
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let gs = unhex("ce61bcd823dc21807e35ee86e025be8525359bee");
+        let item2 = unhex(concat!(
+            "308181306d06092a864886f70d01050d3060304106092a864886f70d01050c30340420",
+            "38a0792f313fc07e54beae94b3abd2718df40d9915ee36d71bc6ad2375cb2d49020101",
+            "020120300a06082a864886f70d0209301b060960864801650304012a040e0d6d58a744e3",
+            "1dbb290e3619b0f604100fadae0924d51701fb19f91a89b80ae8"
+        ));
+        let plain = nss_unwrap(&item2, &gs, b"").expect("current NSS derivation unwraps");
+        assert!(plain.starts_with(b"password-check"));
+    }
+
+    #[test]
+    fn jwe_secfields_open_with_the_sdr_key() {
+        // A logins.db secFields and its key, from the same real
+        // profile: header is the AAD, payload keys are u and p.
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let key = unhex("0f5de14b0f9fdce3c87f4c98f21e2fef04948b7e8f8cc65b87434b5090916019");
+        let plain = jwe_a256gcm_decrypt(
+            "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..qJxsriHjZ_zOHGWa.\
+             NCbZ531cmHgTSiTUBdklv2na6ObLWh9sKlxH8uWSdV0.AHA6c5BC_yUze7u54-lnfA",
+            &key,
+        )
+        .expect("JWE opens");
+        assert_eq!(plain, br#"{"u":"alice","p":"wonderland42"}"#.to_vec());
     }
 
     #[test]
