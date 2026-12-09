@@ -72,6 +72,16 @@ pub struct Entry {
     /// spaces) reads as the first space.
     #[serde(default)]
     pub space: String,
+    /// When the tab was last looked at, seconds since the epoch
+    /// (Session.Entry.touched on the Mac). 0 until known. The
+    /// closing clock counts from it across quits.
+    #[serde(default)]
+    pub touched: u64,
+    /// When the tab was last let go of (unpinned, or its name
+    /// taken away), epoch seconds; 0 when never. The later of
+    /// the two starts the closing clock.
+    #[serde(default)]
+    pub let_go: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -223,6 +233,8 @@ mod tests {
                     split_url: "https://www.rust-lang.org/".into(),
                     space: String::new(),
                     pinned: false,
+                    touched: 0,
+                    let_go: 0,
                 },
                 Entry {
                     url: "https://www.rust-lang.org/".into(),
@@ -231,6 +243,8 @@ mod tests {
                     name: String::new(),
                     split_url: String::new(),
                     space: String::new(),
+                    touched: 0,
+                    let_go: 0,
                 },
             ],
             active: 1,
@@ -241,6 +255,8 @@ mod tests {
                 name: String::new(),
                 split_url: String::new(),
                 space: String::new(),
+                touched: 0,
+                let_go: 0,
             }],
             spaces: vec![
                 SpaceDef::personal(),
@@ -340,6 +356,8 @@ mod tests {
                 name: String::new(),
                 split_url: String::new(),
                 space: String::new(),
+                touched: 0,
+                let_go: 0,
             });
         }
         assert_eq!(shape.recently_closed.len(), RECENTLY_CLOSED_CAP);
@@ -356,6 +374,8 @@ mod tests {
             name: String::new(),
             split_url: String::new(),
             space: String::new(),
+            touched: 0,
+            let_go: 0,
         };
         let shape = Shape {
             tabs: vec![
@@ -387,6 +407,8 @@ mod tests {
                 name: String::new(),
                 split_url: String::new(),
                 space: String::new(),
+                touched: 0,
+                let_go: 0,
             }],
             active: 9,
             recently_closed: Vec::new(),
@@ -410,6 +432,8 @@ mod tests {
                 name: String::new(),
                 split_url: String::new(),
                 space: String::new(),
+                touched: 0,
+                let_go: 0,
             },
             Entry {
                 url: "https://b.example/".into(),
@@ -418,6 +442,8 @@ mod tests {
                 name: String::new(),
                 split_url: String::new(),
                 space: "work".into(),
+                touched: 0,
+                let_go: 0,
             },
             Entry {
                 url: "https://c.example/".into(),
@@ -426,6 +452,8 @@ mod tests {
                 name: String::new(),
                 split_url: String::new(),
                 space: "work".into(),
+                touched: 0,
+                let_go: 0,
             },
         ];
         let work = shape.ordered_in("work");

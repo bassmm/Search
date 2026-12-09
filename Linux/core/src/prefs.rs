@@ -103,6 +103,11 @@ pub struct Prefs {
     /// "sooner" — the Mac's SleepPace raw values.
     #[serde(default = "default_pace")]
     pub sleep_pace: String,
+    /// How long a tab left alone stays open before Search
+    /// closes it itself (Closing.swift): "never" (the Mac's
+    /// absent-pref default), "12h", "day", "week", or "month".
+    #[serde(default = "default_tab_life")]
+    pub tab_life: String,
     /// Spaces: separate sets of tabs, each with sign-ins of its
     /// own. Off unless turned on (Settings › General), as on
     /// the Mac; until then there is the one Personal space and
@@ -127,6 +132,10 @@ pub struct Prefs {
 
 fn default_pace() -> String {
     "normal".to_string()
+}
+
+fn default_tab_life() -> String {
+    "never".to_string()
 }
 
 fn default_true() -> bool {
@@ -159,6 +168,7 @@ impl Default for Prefs {
             awake_sites: Vec::new(),
             sleeps_tabs: true,
             sleep_pace: default_pace(),
+            tab_life: default_tab_life(),
             spaces_on: false,
             downloads_dir: String::new(),
             asks_where_to_save: false,
@@ -278,6 +288,19 @@ impl Prefs {
         }
     }
 
+    /// How long a tab may be left alone before it closes itself,
+    /// in seconds (the Mac's TabLife intervals: 12 hours, a day,
+    /// a week, a month). None when tabs never close.
+    pub fn tab_life_secs(&self) -> Option<u64> {
+        match self.tab_life.as_str() {
+            "12h" => Some(12 * 60 * 60),
+            "day" => Some(24 * 60 * 60),
+            "week" => Some(7 * 24 * 60 * 60),
+            "month" => Some(30 * 24 * 60 * 60),
+            _ => None,
+        }
+    }
+
     /// Whether this host is kept awake from its site card.
     pub fn awake_kept(&self, host: &str) -> bool {
         self.awake_sites.iter().any(|kept| kept == host)
@@ -390,6 +413,7 @@ mod tests {
             awake_sites: vec!["example.com".into()],
             sleeps_tabs: false,
             sleep_pace: "sooner".into(),
+            tab_life: "week".into(),
             spaces_on: true,
             downloads_dir: "/home/bassam/Downloads".into(),
             asks_where_to_save: true,
@@ -428,6 +452,22 @@ mod tests {
         prefs.set_zoom("example.com", 1.0);
         assert_eq!(prefs.zoom_for("example.com"), 1.0);
         assert!(prefs.zoom.is_empty());
+    }
+
+    #[test]
+    fn tab_life_waits_match_the_mac() {
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.tab_life_secs(), None);
+        prefs.tab_life = "12h".into();
+        assert_eq!(prefs.tab_life_secs(), Some(12 * 60 * 60));
+        prefs.tab_life = "day".into();
+        assert_eq!(prefs.tab_life_secs(), Some(24 * 60 * 60));
+        prefs.tab_life = "week".into();
+        assert_eq!(prefs.tab_life_secs(), Some(7 * 24 * 60 * 60));
+        prefs.tab_life = "month".into();
+        assert_eq!(prefs.tab_life_secs(), Some(30 * 24 * 60 * 60));
+        prefs.tab_life = "whenever".into();
+        assert_eq!(prefs.tab_life_secs(), None);
     }
 
     #[test]

@@ -121,8 +121,13 @@ struct TabState {
     // The document-start Dusk script installed for this
     // tab's next page, kept to take it off again.
     dusk_script: Option<UserScript>,
-    // When the tab was last looked at, for putting it to sleep.
+    // When the tab was last looked at, for putting it to sleep
+    // and for closing it left alone.
     touched_ms: u64,
+    // When the tab was last let go of (unpinned, or its name
+    // taken away), epoch milliseconds; 0 when never. The later
+    // of the two starts the closing clock, as on the Mac.
+    let_go_ms: u64,
     // Put to sleep: the page is let go (about:blank), the title
     // and address kept, and selecting the tab wakes it.
     asleep: bool,
@@ -312,6 +317,10 @@ struct State {
     session_path: PathBuf,
     history_path: PathBuf,
     bookmarks_path: PathBuf,
+    // The tabs Search closed by itself, kept a month (see
+    // archive in core).
+    archive: Mutex<search_core::archive::Archive>,
+    archive_path: PathBuf,
 }
 
 type Shared = Arc<State>;
@@ -333,6 +342,7 @@ struct Panels {
     bookmarks: Option<gtk4::Popover>,
     history: Option<gtk4::Popover>,
     downloads: Option<gtk4::Popover>,
+    archive: Option<gtk4::Popover>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,6 +350,7 @@ enum PanelKind {
     Bookmarks,
     History,
     Downloads,
+    Archive,
 }
 
 fn current_tab_id(state: &Shared) -> Option<String> {
@@ -1423,6 +1434,15 @@ fn save_session(state: &Shared) {
                     String::new()
                 },
                 space: tab.space.clone(),
+                // The front tab is being looked at now; the
+                // rest keep when they were last looked at, so
+                // the closing clock counts across quits.
+                touched: if visible.as_deref() == Some(tab.id.as_str()) {
+                    now_ms() / 1000
+                } else {
+                    tab.touched_ms / 1000
+                },
+                let_go: tab.let_go_ms / 1000,
             });
         }
     }
@@ -5115,7 +5135,7 @@ fn add_tab(
     load_now: bool,
 ) -> String {
     let space = current_space_id(state);
-    add_tab_pinned(state, url, title, private, load_now, false, "", "", &space)
+    add_tab_pinned(state, url, title, private, load_now, false, "", "", &space, 0, 0)
 }
 
 fn add_tab_pinned(
@@ -5128,6 +5148,8 @@ fn add_tab_pinned(
     name: &str,
     split_url: &str,
     space: &str,
+    touched_secs: u64,
+    let_go_secs: u64,
 ) -> String {
     let id = format!("tab-{}", next_id());
     let (web, session) = if private {
@@ -5675,7 +5697,12 @@ fn add_tab_pinned(
         dusk_darkened: false,
         dusk_native: None,
         dusk_script: None,
-        touched_ms: now_ms(),
+        touched_ms: if touched_secs > 0 {
+            touched_secs.saturating_mul(1000)
+        } else {
+            now_ms()
+        },
+        let_go_ms: let_go_secs.saturating_mul(1000),
         asleep: false,
         sleep_scroll: None,
         kept_storage: None,
@@ -5764,6 +5791,10 @@ fn set_pinned(state: &Shared, id: &str) {
         let close_button = tabs[pos].close.clone();
         let mut tab = tabs.remove(pos);
         tab.pinned = pinning;
+        if !pinning {
+            // Let go of: the closing clock starts here.
+            tab.let_go_ms = now_ms();
+        }
         let at = if pinning {
             // After the last pin, so letters never move under the hand.
             tabs.iter().filter(|other| other.pinned).count()
@@ -6048,9 +6079,175 @@ fn sleep_tab_primary(state: &Shared, tab_id: &str, force: bool) {
     );
 }
 
+/// Why a tab stays open however long it is left, nil when
+/// nothing keeps it (Closing.swift's stays(because:), minus
+/// groups and bench tabs, which Linux does not have). An asleep
+/// or never-loaded tab is no keep: those are the ones that go.
+fn stays_reason(state: &Shared, tab_id: &str) -> Option<&'static str> {
+    let visible = current_tab_id(state).as_deref() == Some(tab_id);
+    let downloads_busy = state.downloads.lock().unwrap().any_in_progress();
+    let tabs = state.tabs.lock().unwrap();
+    let tab = tabs.iter().find(|tab| tab.id == tab_id)?;
+    if visible {
+        return Some("on screen");
+    }
+    if tab.pinned {
+        return Some("pinned");
+    }
+    if !tab.name.is_empty() {
+        return Some("named");
+    }
+    if tab.private {
+        return Some("private");
+    }
+    if tab.url.is_empty() || tab.url == "about:blank" {
+        return Some("blank");
+    }
+    if tab.reading {
+        return Some("reader");
+    }
+    if tab.picking {
+        return Some("pointing");
+    }
+    if tab.web.is_loading() {
+        return Some("still loading");
+    }
+    if tab.web.is_playing_audio() {
+        return Some("playing sound");
+    }
+    if let Some(partner) = &tab.split_web {
+        if partner.is_loading() {
+            return Some("still loading");
+        }
+        if partner.is_playing_audio() {
+            return Some("playing sound");
+        }
+    }
+    if downloads_busy {
+        return Some("downloading");
+    }
+    if let Some(host) = Curtain::host_of(&tab.url) {
+        if state.prefs.lock().unwrap().awake_kept(&host) {
+            return Some("kept awake");
+        }
+    }
+    None
+}
+
+/// Every tab left alone past its time closes, in this space's
+/// row and the others' (Closing.swift's closeLeftAlone). At
+/// launch, and then with each look for tabs to sleep.
+fn close_left_alone(state: &Shared) {
+    let Some(wait) = state.prefs.lock().unwrap().tab_life_secs() else {
+        return;
+    };
+    let since = now_ms().saturating_sub(wait * 1000);
+    let due: Vec<String> = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .filter(|tab| tab.touched_ms.max(tab.let_go_ms) <= since)
+            .map(|tab| tab.id.clone())
+            .collect()
+    };
+    for id in due {
+        retire_tab(state, &id, since);
+    }
+}
+
+/// Ask the page whether it holds something typed, as sleeping
+/// does, and close only when neither pane does. Then it looks
+/// again: the tab may have been looked at while the page
+/// answered.
+fn retire_tab(state: &Shared, tab_id: &str, since: u64) {
+    if stays_reason(state, tab_id).is_some() {
+        return;
+    }
+    let partner = {
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.split_web.clone())
+    };
+    match partner {
+        Some(partner) => {
+            let state_p = state.clone();
+            let tab_p = tab_id.to_string();
+            partner.evaluate_javascript(
+                TYPED_JS,
+                None,
+                None,
+                None::<&gtk4::gio::Cancellable>,
+                move |result| {
+                    let typed = result.map(|value| value.to_string() == "typed").unwrap_or(false);
+                    if !typed {
+                        retire_primary(&state_p, &tab_p, since);
+                    }
+                },
+            );
+        }
+        None => retire_primary(state, tab_id, since),
+    }
+}
+
+fn retire_primary(state: &Shared, tab_id: &str, since: u64) {
+    let Some(primary) = ({
+        let tabs = state.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.web.clone())
+    }) else {
+        return;
+    };
+    let state_p = state.clone();
+    let tab_p = tab_id.to_string();
+    primary.evaluate_javascript(
+        TYPED_JS,
+        None,
+        None,
+        None::<&gtk4::gio::Cancellable>,
+        move |result| {
+            let typed = result.map(|value| value.to_string() == "typed").unwrap_or(false);
+            if typed {
+                return;
+            }
+            let still_due = stays_reason(&state_p, &tab_p).is_none()
+                && {
+                    let tabs = state_p.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == tab_p)
+                        .map(|tab| tab.touched_ms.max(tab.let_go_ms) <= since)
+                        .unwrap_or(false)
+                };
+            if still_due {
+                archive_tab(&state_p, &tab_p);
+                close_tab(&state_p, &tab_p);
+            }
+        },
+    );
+}
+
+/// Closing one by itself: into the archive first. Never a
+/// private tab, which nothing keeps.
+fn archive_tab(state: &Shared, tab_id: &str) {
+    let (url, title, private) = {
+        let tabs = state.tabs.lock().unwrap();
+        let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        (tab.url.clone(), tab.title.clone(), tab.private)
+    };
+    if private {
+        return;
+    }
+    let mut archive = state.archive.lock().unwrap();
+    archive.add(&url, &title, now_ms() / 1000);
+    archive.save(&state.archive_path);
+}
+
 /// The once-a-minute look: tabs left alone past the chosen wait
 /// are put to sleep, one by one.
 fn sweep_sleep(state: &Shared) {
+    close_left_alone(state);
     let (enabled, wait_ms) = {
         let prefs = state.prefs.lock().unwrap();
         (prefs.sleeps_tabs, prefs.sleep_after_secs() * 1000)
@@ -6106,6 +6303,10 @@ fn commit_rename(state: &Shared, tab_id: &str) {
     {
         let mut tabs = state.tabs.lock().unwrap();
         if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if new_name.is_empty() && !tab.name.is_empty() {
+                // Its name taken away: let go of, like an unpin.
+                tab.let_go_ms = now_ms();
+            }
             tab.name = new_name;
             let shown = if tab.name.is_empty() {
                 tab.title.clone()
@@ -6166,6 +6367,8 @@ fn close_tab(state: &Shared, id: &str) {
                     String::new()
                 },
                 space: tab.space.clone(),
+                touched: tab.touched_ms / 1000,
+                let_go: tab.let_go_ms / 1000,
             },
         );
         recent.truncate(search_core::session::RECENTLY_CLOSED_CAP);
@@ -6643,6 +6846,50 @@ fn open_settings(state: &Shared) {
     pace_note.add_css_class("search-settings-caption");
     pace_note.set_xalign(0.0);
     card.append(&pace_note);
+    let life_row = GtkBox::new(Orientation::Horizontal, 8);
+    life_row.set_margin_top(4);
+    let life_label = Label::new(Some("Close tabs left alone"));
+    life_label.set_hexpand(true);
+    life_label.set_xalign(0.0);
+    let life_dropdown = gtk4::DropDown::from_strings(&[
+        "Never",
+        "After 12 hours",
+        "After a day",
+        "After a week",
+        "After a month",
+    ]);
+    let current_life = state.prefs.lock().unwrap().tab_life.clone();
+    life_dropdown.set_selected(match current_life.as_str() {
+        "12h" => 1,
+        "day" => 2,
+        "week" => 3,
+        "month" => 4,
+        _ => 0,
+    });
+    life_row.append(&life_label);
+    life_row.append(&life_dropdown);
+    card.append(&life_row);
+    let life_note = Label::new(Some(
+        "Tabs Search closes land in Archived Tabs for 30 days.",
+    ));
+    life_note.add_css_class("search-settings-caption");
+    life_note.set_xalign(0.0);
+    card.append(&life_note);
+    {
+        let state = state.clone();
+        life_dropdown.connect_notify_local(Some("selected"), move |dropdown, _| {
+            let value = match dropdown.selected() {
+                1 => "12h",
+                2 => "day",
+                3 => "week",
+                4 => "month",
+                _ => "never",
+            };
+            let mut prefs = state.prefs.lock().unwrap();
+            prefs.tab_life = value.to_string();
+            prefs.save(&state.prefs_path);
+        });
+    }
     {
         let state = state.clone();
         sleep_switch.connect_state_set(move |_, on| {
@@ -7492,6 +7739,7 @@ fn close_panel(state: &Shared, kind: PanelKind) {
             PanelKind::Bookmarks => panels.bookmarks.clone(),
             PanelKind::History => panels.history.clone(),
             PanelKind::Downloads => panels.downloads.clone(),
+            PanelKind::Archive => panels.archive.clone(),
         }
     };
     if let Some(popover) = popover {
@@ -7504,6 +7752,7 @@ fn refresh_panel(state: &Shared, kind: PanelKind, list: &GtkBox, search: &Entry)
         PanelKind::History => refresh_history_panel(state, list, search),
         PanelKind::Bookmarks => refresh_bookmarks_panel(state, list, search),
         PanelKind::Downloads => refresh_downloads_panel(state, list, search),
+        PanelKind::Archive => refresh_archive_panel(state, list, search),
     }
 }
 
@@ -7563,6 +7812,122 @@ fn refresh_history_panel(state: &Shared, list: &GtkBox, search: &Entry) {
     }
     if shown == 0 {
         empty_panel_label(list, "No visits match.");
+    }
+}
+
+fn local_dt(secs: u64) -> gtk4::glib::DateTime {
+    gtk4::glib::DateTime::from_unix_local(secs as i64)
+        .unwrap_or_else(|_| gtk4::glib::DateTime::from_unix_local(0).expect("the epoch"))
+}
+
+/// The local day an epoch second falls on.
+fn local_day(secs: u64) -> (i32, u32, u32) {
+    let dt = local_dt(secs);
+    (dt.year(), dt.month() as u32, dt.day_of_month() as u32)
+}
+
+/// A day's name as the Mac's lists give it (When.day): Today,
+/// Yesterday, or the day and month.
+fn day_caption(secs: u64, now: u64) -> String {
+    let day = local_day(secs);
+    if day == local_day(now) {
+        return "Today".to_string();
+    }
+    let yesterday = local_dt(now).add_days(-1).unwrap_or_else(|_| local_dt(now));
+    if day == (
+        yesterday.year(),
+        yesterday.month() as u32,
+        yesterday.day_of_month() as u32,
+    ) {
+        return "Yesterday".to_string();
+    }
+    local_dt(secs)
+        .format("%-d %B")
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The time of day (When.clock).
+fn clock_text(secs: u64) -> String {
+    local_dt(secs)
+        .format("%-I:%M %p")
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// From the list: a tab of its own in front, and out of the
+/// archive (Browser.reopen on the Mac).
+fn reopen_archived(state: &Shared, id: u64, url: &str) {
+    {
+        let mut archive = state.archive.lock().unwrap();
+        archive.remove(id);
+        archive.save(&state.archive_path);
+    }
+    add_tab(state, url, "", false, true);
+    close_panel(state, PanelKind::Archive);
+}
+
+/// History › Archived Tabs…, in a panel: a search, each day's
+/// name, then its tabs; a click opens one again.
+fn refresh_archive_panel(state: &Shared, list: &GtkBox, search: &Entry) {
+    clear_box(list);
+    let needle = search.text();
+    let now = now_ms() / 1000;
+    let listed = state.archive.lock().unwrap().listed(&needle, now);
+    if listed.is_empty() {
+        let text = if needle.trim().is_empty() {
+            if state.prefs.lock().unwrap().tab_life_secs().is_none() {
+                "Tabs never close by themselves (Settings › Tabs)."
+            } else {
+                "Nothing yet. Tabs Search closes for you land here."
+            }
+        } else {
+            "Nothing matches."
+        };
+        empty_panel_label(list, text);
+        return;
+    }
+    let mut current_day: Option<(i32, u32, u32)> = None;
+    for tab in &listed {
+        let day = local_day(tab.closed);
+        if current_day != Some(day) {
+            current_day = Some(day);
+            let caption = Label::new(Some(&day_caption(tab.closed, now)));
+            caption.add_css_class("search-settings-caption");
+            caption.set_xalign(0.0);
+            caption.set_margin_top(10);
+            caption.set_margin_bottom(4);
+            list.append(&caption);
+        }
+        let site = tab.site();
+        let clock = clock_text(tab.closed);
+        let sub = if site.is_empty() {
+            clock
+        } else {
+            format!("{site} · {clock}")
+        };
+        let (row, open, delete) = panel_row_shell(&tab.label(), &sub, Some(&tab.url), true);
+        {
+            let state = state.clone();
+            let id = tab.id;
+            let url = tab.url.clone();
+            open.connect_clicked(move |_| reopen_archived(&state, id, &url));
+        }
+        {
+            let state = state.clone();
+            let list = list.clone();
+            let search = search.clone();
+            let id = tab.id;
+            delete.connect_clicked(move |_| {
+                {
+                    let mut archive = state.archive.lock().unwrap();
+                    archive.remove(id);
+                    archive.save(&state.archive_path);
+                }
+                refresh_archive_panel(&state, &list, &search);
+            });
+        }
+        list.append(&row);
     }
 }
 
@@ -8127,6 +8492,7 @@ fn build_panel(
     let (title, footer) = match kind {
         PanelKind::History => ("History", Some("Clear history")),
         PanelKind::Downloads => ("Downloads", Some("Clear finished")),
+        PanelKind::Archive => ("Archived Tabs", Some("Clear")),
         PanelKind::Bookmarks => ("Bookmarks", Some("New Folder…")),
     };
     let popover = gtk4::Popover::new();
@@ -8183,6 +8549,11 @@ fn build_panel(
                     store.clear_finished();
                     store.save(&state.downloads_path);
                 }
+                PanelKind::Archive => {
+                    let mut archive = state.archive.lock().unwrap();
+                    archive.clear();
+                    archive.save(&state.archive_path);
+                }
                 PanelKind::Bookmarks => {
                     ask_new_folder(&state, Vec::new(), &anchor, &list, &search);
                 }
@@ -8204,6 +8575,7 @@ fn build_panel(
             PanelKind::Bookmarks => panels.bookmarks = Some(popover.clone()),
             PanelKind::History => panels.history = Some(popover.clone()),
             PanelKind::Downloads => panels.downloads = Some(popover.clone()),
+            PanelKind::Archive => panels.archive = Some(popover.clone()),
         }
     }
     (popover, list, search)
@@ -8218,6 +8590,7 @@ fn stored_panel_widgets(
         PanelKind::Bookmarks => panels.bookmarks.clone()?,
         PanelKind::History => panels.history.clone()?,
         PanelKind::Downloads => panels.downloads.clone()?,
+        PanelKind::Archive => panels.archive.clone()?,
     };
     let content = popover.child()?;
     let content = content.downcast::<GtkBox>().ok()?;
@@ -10926,7 +11299,7 @@ fn reopen_closed(state: &Shared) {
         if space != current_space_id(state) {
             switch_space(state, &space);
         }
-        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name, &entry.split_url, &space);
+        add_tab_pinned(state, &entry.url, &entry.title, false, true, false, &entry.name, &entry.split_url, &space, entry.touched, entry.let_go);
         save_session(state);
     }
 }
@@ -11111,11 +11484,13 @@ fn build_ui(app: &Application) {
     };
     let bookmarks_button = menu_item("user-bookmarks-symbolic", "Bookmarks");
     let history_button = menu_item("document-open-recent-symbolic", "History");
+    let archive_button = menu_item("document-recent-symbolic", "Archived Tabs");
     let downloads_button = menu_item("folder-download-symbolic", "Downloads");
     let export_button = menu_item("document-save-symbolic", "Export Bookmarks…");
     let settings_button = menu_item("preferences-system-symbolic", "Settings");
     menu_box.append(&bookmarks_button);
     menu_box.append(&history_button);
+    menu_box.append(&archive_button);
     menu_box.append(&downloads_button);
     menu_box.append(&export_button);
     menu_box.append(&settings_button);
@@ -11333,6 +11708,10 @@ fn build_ui(app: &Application) {
         session_path: search_core::paths::session_file(),
         history_path: search_core::paths::history_file(),
         bookmarks_path: search_core::paths::bookmarks_file(),
+        archive: Mutex::new(search_core::archive::Archive::load(
+            &search_core::paths::archive_file(),
+        )),
+        archive_path: search_core::paths::archive_file(),
     });
     SHARED.with(|shared| *shared.borrow_mut() = Some(state.clone()));
 
@@ -11466,6 +11845,15 @@ fn build_ui(app: &Application) {
         let menu_popover = menu_popover.clone();
         history_button.connect_clicked(move |_| {
             toggle_panel(&state, PanelKind::History, &menu_button);
+            menu_popover.popdown();
+        });
+    }
+    {
+        let state = state.clone();
+        let menu_button = menu_button.clone();
+        let menu_popover = menu_popover.clone();
+        archive_button.connect_clicked(move |_| {
+            toggle_panel(&state, PanelKind::Archive, &menu_button);
             menu_popover.popdown();
         });
     }
@@ -11907,6 +12295,7 @@ fn build_ui(app: &Application) {
             } else {
                 first_id.clone()
             };
+            let now_secs = now_ms() / 1000;
             let id = add_tab_pinned(
                 &state,
                 &entry.url,
@@ -11917,6 +12306,8 @@ fn build_ui(app: &Application) {
                 &entry.name,
                 &entry.split_url,
                 &space,
+                entry.touched.min(now_secs),
+                entry.let_go.min(now_secs),
             );
             ids.push(id);
         }
@@ -11940,6 +12331,9 @@ fn build_ui(app: &Application) {
     }
     refresh_space_buttons(&state);
     apply_space_wash(&state);
+    // Tabs left alone past their time close at launch too:
+    // the clock counts across quits, from the session file.
+    close_left_alone(&state);
     window.present();
     // Screenshot runs open Settings on the front window.
     if std::env::var_os("SEARCH_LINUX_OPEN_SETTINGS").is_some() {
