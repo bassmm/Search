@@ -22,5 +22,6 @@ pub mod kept;
 pub mod passwords;
 pub mod paths;
 pub mod registrable;
+pub mod selection;
 pub mod session;
 pub mod shield;

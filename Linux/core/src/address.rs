@@ -49,7 +49,7 @@ fn search_with(text: &str, template: &str) -> String {
 
 /// The address `text` already is: a scheme carrying a place, or
 /// a bare host. `None` when the words are a search instead.
-fn host_form(text: &str) -> Option<String> {
+pub(crate) fn host_form(text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")) {
         if !rest.is_empty() && !rest.starts_with(' ') {
             return Some(text.to_string());

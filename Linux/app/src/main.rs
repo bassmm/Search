@@ -138,6 +138,10 @@ struct TabState {
     // The last load failed on its certificate, so the lock shows
     // the site as not secure.
     tls_bad: bool,
+    // The selection the page told us on the last right-click,
+    // with when: the Go to item reads it while it is fresh.
+    selection_text: String,
+    selection_at_ms: u64,
     // A sign-in the page just sent, held until the next page
     // judges it (see settle_sign_in).
     sent: Option<SentSignIn>,
@@ -2113,6 +2117,25 @@ fn register_tab_handlers(state: &Shared, id: String, web: &WebView, partner: boo
             dusk_message(&state_dusk, &id_dusk, value, &web_dusk, partner);
         });
     }
+    // The selection relay: what the page has selected is told
+    // on the right-click itself, before the menu opens, so the
+    // Go to item can be named for the address in it.
+    if let Some(manager) = web.user_content_manager() {
+        manager.register_script_message_handler("officeSelection", None);
+        let selection = UserScript::new(
+            search_core::selection::SELECTION_JS,
+            UserContentInjectedFrames::AllFrames,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        );
+        manager.add_script(&selection);
+        let state_sel = state.clone();
+        let id_sel = id.clone();
+        manager.connect_script_message_received(Some("officeSelection"), move |_, value| {
+            selection_message(&state_sel, &id_sel, value);
+        });
+    }
 }
 
 /// The page context menu every pane gets (see add_tab).
@@ -2190,6 +2213,25 @@ fn wire_web_menu(state: &Shared, id: String, web: &WebView) {
                     }
                 }));
             }
+            {
+                let selection = {
+                    let tabs = state.tabs.lock().unwrap();
+                    tabs.iter()
+                        .find(|tab| tab.id == id)
+                        .map(|tab| (tab.selection_text.clone(), tab.selection_at_ms))
+                        .unwrap_or_default()
+                };
+                if now_ms().saturating_sub(selection.1) <= search_core::selection::FRESH_MS {
+                    if let Some(url) = search_core::selection::url_in(&selection.0) {
+                        let item_title = search_core::selection::title(&url);
+                        let state_go = state.clone();
+                        let item = ctx_item("search-go-selection", &item_title, move || {
+                            add_tab(&state_go, &url, "", false, true);
+                        });
+                        menu.append(&item);
+                    }
+                }
+            }
             let extras = <WebView as webkit6::prelude::WebViewExt>::settings(&web)
                 .map(|settings| settings.property::<bool>("enable-developer-extras"))
                 .unwrap_or(false);
@@ -2210,7 +2252,9 @@ fn wire_web_menu(state: &Shared, id: String, web: &WebView) {
             menu.append(&ctx_item("search-site-info", "Site Information…", move || {
                 show_site_card(&state_card, &id_card);
             }));
-            true
+            // FALSE shows the customized menu; TRUE would
+            // prevent it (WebKitWebView::context-menu docs).
+            false
         });
     }
 }
@@ -2946,6 +2990,8 @@ fn add_tab_pinned(
         kept_script: None,
         picking: false,
         tls_bad: false,
+        selection_text: String::new(),
+        selection_at_ms: 0,
         sent: None,
         named: None,
         veil_sheet: None,
@@ -4867,6 +4913,15 @@ fn warm_password_cache(state: &Shared) {
 
 /// What the forms script said: a sign-in sent, a first step's
 /// name, the boxes gone, or a sign-in found waiting.
+fn selection_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value) {
+    let text = js_string(value, "text");
+    let mut tabs = state.tabs.lock().unwrap();
+    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        tab.selection_text = text;
+        tab.selection_at_ms = now_ms();
+    }
+}
+
 fn forms_message(state: &Shared, tab_id: &str, value: &webkit6::javascriptcore::Value) {
     match js_string(value, "kind").as_str() {
         "submit" => {

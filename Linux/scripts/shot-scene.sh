@@ -57,6 +57,23 @@ if [ -n "${SEARCH_LINUX_TYPE:-}" ]; then
   env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool key Return
   sleep 8
 fi
+if [ -n "${SEARCH_LINUX_SELECT_DRAG:-}" ]; then
+  # shellcheck disable=SC2086
+  set -- $SEARCH_LINUX_SELECT_DRAG
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove "$1" "$2" mousedown 1
+  sleep 1
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove "$3" "$4"
+  sleep 1
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mouseup 1
+  sleep 2
+fi
+if [ -n "${SEARCH_LINUX_RIGHT_CLICK:-}" ]; then
+  # shellcheck disable=SC2086
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mousemove $SEARCH_LINUX_RIGHT_CLICK mousedown 3
+  sleep 1
+  env -u WAYLAND_DISPLAY DISPLAY=:99 xdotool mouseup 3
+  sleep 2
+fi
 env -u WAYLAND_DISPLAY DISPLAY=:99 import -window root "$OUT"
 kill $APP_PID 2>/dev/null || true
 sleep 1
